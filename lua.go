@@ -14,7 +14,8 @@ type Lua struct {
 	id      string
 	resolve func(context.Context, *dns.Msg, ClientInfo) (lua.Pair[*dns.Msg, *luaError], error)
 
-	opt LuaOptions
+	opt     LuaOptions
+	metrics *luaUpstreamMetrics
 }
 
 var _ Resolver = &Lua{}
@@ -23,7 +24,7 @@ func NewLua(id string, opt LuaOptions, resolvers ...Resolver) (*Lua, error) {
 	if opt.Timeout == 0 {
 		opt.Timeout = defaultLuaTimeout
 	}
-	r := &Lua{id: id, opt: opt}
+	r := &Lua{id: id, opt: opt, metrics: newLuaUpstreamMetrics(id)}
 
 	rt, err := newLuaRuntime(!opt.NoSandbox, resolvers)
 	if err != nil {
@@ -73,13 +74,18 @@ func (r *Lua) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 
 // context bounds a run of the script by the configured timeout. The
 // interpreter checks for cancellation between instructions, so a loop with no
-// exit is cut off. Time spent inside a Go call, an upstream resolver above all,
-// is not interrupted but does count towards the limit.
+// exit is cut off. Native resolver calls wait on the same deadline and return
+// at it; an upstream Resolver has no context, so its call can finish in the
+// background.
 func (r *Lua) context() (context.Context, context.CancelFunc) {
-	if r.opt.Timeout < 0 {
-		return context.Background(), func() {}
+	var (
+		ctx    context.Context    = context.Background()
+		cancel context.CancelFunc = func() {}
+	)
+	if r.opt.Timeout >= 0 {
+		ctx, cancel = context.WithTimeout(ctx, r.opt.Timeout)
 	}
-	return context.WithTimeout(context.Background(), r.opt.Timeout)
+	return context.WithValue(ctx, luaMetricsKey{}, r.metrics), cancel
 }
 
 func (r *Lua) String() string {

@@ -23,6 +23,9 @@ type Cache struct {
 	backend  CacheBackend
 }
 
+// Backend wire corruption counters use fixed backend kinds, never cache keys.
+var cacheWireReject = getVarMap("cache", "backend", "wire_reject")
+
 type cacheMetrics struct {
 	// Cache hit count.
 	hit *expvar.Int
@@ -30,6 +33,8 @@ type cacheMetrics struct {
 	miss *expvar.Int
 	// Current cache entry count.
 	entries *expvar.Int
+	// Rejected malformed OPT layouts, by path and bounded reason.
+	reject *expvar.Map
 }
 
 var _ Resolver = &Cache{}
@@ -156,6 +161,7 @@ func NewCache(id string, resolver Resolver, opt CacheOptions) *Cache {
 			hit:     getVarInt("cache", id, "hit"),
 			miss:    getVarInt("cache", id, "miss"),
 			entries: getVarInt("cache", id, "entries"),
+			reject:  getVarMap("cache", id, "reject"),
 		},
 	}
 	if c.NegativeTTL == 0 {
@@ -189,6 +195,9 @@ func (r *Cache) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	// just pass it through and bypass caching. The same goes for anything that
 	// isn't a query, like NOTIFY, since the cache doesn't tell them apart.
 	if len(q.Question) > 1 || q.Opcode != dns.OpcodeQuery {
+		return r.resolver.Resolve(q, ci)
+	}
+	if r.rejectMalformedOPT("query", q) {
 		return r.resolver.Resolve(q, ci)
 	}
 
@@ -227,6 +236,10 @@ func (r *Cache) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 					// Send the same query upstream
 					prefetchA, err := r.resolver.Resolve(prefetchQ, ci)
 					if err != nil || prefetchA == nil {
+						return
+					}
+
+					if r.rejectMalformedOPT("prefetch", prefetchA) {
 						return
 					}
 
@@ -276,6 +289,17 @@ func (r *Cache) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	return a, nil
 }
 
+// rejectMalformedOPT records a bounded reason and reports whether msg has an
+// invalid OPT layout. path is one of query, hit, admission, prefetch, harden.
+func (r *Cache) rejectMalformedOPT(path string, msg *dns.Msg) bool {
+	reason := invalidResolverOPT(msg)
+	if reason == "" {
+		return false
+	}
+	r.metrics.reject.Add(path+"-"+reason, 1)
+	return true
+}
+
 func (r *Cache) String() string {
 	return r.id
 }
@@ -287,7 +311,7 @@ const maxHardenLabels = 10
 // Returns an answer from the cache with its TTL updated or false in case of a cache-miss.
 func (r *Cache) answerFromCache(q *dns.Msg) (*dns.Msg, bool, bool) {
 	a, prefetchEligible, ok := r.backend.Lookup(q)
-	if ok {
+	if ok && !r.rejectMalformedOPT("hit", a) {
 		if r.ShuffleAnswerFunc != nil {
 			r.ShuffleAnswerFunc(a)
 		}
@@ -307,6 +331,9 @@ func (r *Cache) answerFromCache(q *dns.Msg) (*dns.Msg, bool, bool) {
 			}
 			newQ.Question[0].Name = name[i:]
 			if a, _, ok := r.backend.Lookup(newQ); ok {
+				if r.rejectMalformedOPT("harden", a) {
+					break
+				}
 				// With a CNAME in the answer, it's the target that doesn't exist. Without
 				// a SOA it's not from the zone, but a blocklist for example, and only
 				// about this name.
@@ -326,6 +353,9 @@ func hasSOA(a *dns.Msg) bool {
 }
 
 func (r *Cache) storeInCache(query, answer *dns.Msg) {
+	if r.rejectMalformedOPT("admission", answer) {
+		return
+	}
 	now := time.Now()
 
 	// Prepare an item for the cache, without expiry for now

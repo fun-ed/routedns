@@ -3,8 +3,11 @@
 package rdns
 
 import (
+	"context"
+	"errors"
+	"expvar"
 	"fmt"
-	"sync"
+	"net"
 
 	lua "github.com/folbricht/glua"
 	"github.com/miekg/dns"
@@ -14,6 +17,42 @@ import (
 
 // luaResolver is an upstream resolver as scripts see it.
 type luaResolver struct{ r Resolver }
+
+// Fixed upstream outcome labels. No name, type, client or error text is
+// recorded, so the metric cardinality is fixed.
+const (
+	luaUpstreamMalformedOPT    = "malformed_opt"
+	luaUpstreamTimeout         = "timeout"
+	luaUpstreamError           = "upstream_error"
+	luaUpstreamNilResponse     = "nil_response"
+	luaUpstreamEDEUnknown      = "ede_unregistered"
+	luaUpstreamProviderTimeout = "provider_timeout"
+	luaUpstreamMalformedWire   = "malformed_wire"
+	luaUpstreamTrailingData    = "trailing_data"
+)
+
+type luaUpstreamMetrics struct {
+	outcomes *expvar.Map
+	edeCodes *expvar.Map
+}
+
+func newLuaUpstreamMetrics(id string) *luaUpstreamMetrics {
+	return &luaUpstreamMetrics{outcomes: getVarMap("lua", id, "upstream"), edeCodes: getVarMap("lua", id, "ede_codes")}
+}
+
+func (m *luaUpstreamMetrics) add(outcome string) {
+	if m != nil && m.outcomes != nil {
+		m.outcomes.Add(outcome, 1)
+	}
+}
+
+type luaMetricsKey struct{}
+
+// luaMetricsFrom returns the metrics attached to the Lua entry's context.
+func luaMetricsFrom(ctx context.Context) *luaUpstreamMetrics {
+	m, _ := ctx.Value(luaMetricsKey{}).(*luaUpstreamMetrics)
+	return m
+}
 
 // luaResolverTypes makes the resolvers available to scripts as the Resolvers
 // array.
@@ -33,48 +72,126 @@ func resolverResolve(c *lua.Call) error {
 	r := c.Arg[*luaResolver](0)
 	msg := c.Arg[*dns.Msg](1)
 	ci := c.Arg[ClientInfo](2)
+	ctx := c.Context()
+	metrics := luaMetricsFrom(ctx)
 
-	resp, err := r.r.Resolve(msg, ci)
-	if !validResolverOPT(resp) {
-		resp, err = nil, fmt.Errorf("invalid upstream OPT record layout")
-	}
-
-	// The upstream query isn't interrupted at the deadline, so end the
-	// script once it returns past it, rather than at the interpreter's next
-	// check, which can be a thousand more queries away.
-	if err := c.Context().Err(); err != nil {
+	// Don't start more upstream work once the script has run out of time.
+	if err := ctx.Err(); err != nil {
+		metrics.add(luaUpstreamTimeout)
 		return lua.Terminate(err)
 	}
 
+	resp, err := luaResolveUpstream(ctx, r.r, msg, ci)
+	// Resolver.Resolve has no context, so a call that passes the deadline is
+	// left to finish in the background; end the script now rather than at the
+	// interpreter's next check, which can be a thousand more queries away.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		metrics.add(luaUpstreamTimeout)
+		return lua.Terminate(ctxErr)
+	}
+
 	// Return the answer and the error
+	resp, err = luaUpstreamResult(metrics, resp, err)
 	if err != nil {
 		return c.Return2(resp, &luaError{err})
 	}
 	return c.Return2(resp, (*luaError)(nil))
 }
 
-// RFC 6891 allows at most one OPT, with a root owner in Additional only.
-// Reject malformed replies before Lua can select a misleading last OPT.
-func validResolverOPT(msg *dns.Msg) bool {
-	if msg == nil {
-		return true
+// luaResolveUpstream runs one upstream call and waits for it no longer than
+// the script's context allows. Resolver.Resolve can't be cancelled, so after
+// a timeout at most this one call remains in flight; the buffered channel lets
+// its goroutine exit when it returns.
+func luaResolveUpstream(ctx context.Context, r Resolver, msg *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if ctx.Done() == nil { // no configured timeout
+		return r.Resolve(msg, ci)
 	}
-	seen := false
-	for section, records := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
-		for _, rr := range records {
-			if rr.Header().Rrtype != dns.TypeOPT {
-				continue
-			}
-			if _, ok := rr.(*dns.OPT); !ok || section != 2 || seen || rr.Header().Name != "." {
-				return false
-			}
-			seen = true
+	type result struct {
+		msg *dns.Msg
+		err error
+	}
+	ch := make(chan result, 1)
+	request := msg.Copy()
+	go func() {
+		if err := ctx.Err(); err != nil {
+			ch <- result{nil, err}
+			return
 		}
+		resp, err := r.Resolve(request, ci)
+		ch <- result{resp, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.msg, res.err
 	}
-	return true
 }
 
-// Experimental bounded batch; wait for every result before returning to Lua.
+// luaUpstreamResult applies the native reply gate and counts what came back.
+func luaUpstreamResult(metrics *luaUpstreamMetrics, resp *dns.Msg, err error) (*dns.Msg, error) {
+	if !validResolverOPT(resp) {
+		metrics.add(luaUpstreamMalformedOPT)
+		return nil, fmt.Errorf("invalid upstream OPT record layout")
+	}
+	if err != nil {
+		var queryTimeout QueryTimeoutError
+		var netError net.Error
+		switch {
+		case errors.Is(err, errInvalidOPT):
+			metrics.add(luaUpstreamMalformedOPT)
+		case errors.Is(err, errTrailingData):
+			metrics.add(luaUpstreamTrailingData)
+		case errors.Is(err, errMalformedWire):
+			metrics.add(luaUpstreamMalformedWire)
+		case errors.As(err, &queryTimeout), errors.Is(err, context.DeadlineExceeded), errors.As(err, &netError) && netError.Timeout():
+			metrics.add(luaUpstreamProviderTimeout)
+		default:
+			metrics.add(luaUpstreamError)
+		}
+		return resp, err
+	}
+	if resp == nil {
+		metrics.add(luaUpstreamNilResponse)
+		return nil, nil
+	}
+	if hasUnregisteredEDE(resp) {
+		metrics.add(luaUpstreamEDEUnknown)
+	}
+	if metrics != nil && resp.IsEdns0() != nil {
+		for _, option := range resp.IsEdns0().Option {
+			if ede, ok := option.(*dns.EDNS0_EDE); ok {
+				key := "other"
+				if ede.InfoCode <= 35 {
+					key = fmt.Sprint(ede.InfoCode)
+				}
+				metrics.edeCodes.Add(key, 1)
+			}
+		}
+	}
+	return resp, nil
+}
+
+// hasUnregisteredEDE reports whether a reply carries an EDE code outside
+// the current IANA assigned range (0–35). Policy-dependent UNKNOWN verdicts stay in Lua.
+func hasUnregisteredEDE(msg *dns.Msg) bool {
+	opt := msg.IsEdns0()
+	if opt == nil {
+		return false
+	}
+	for _, option := range opt.Option {
+		ede, ok := option.(*dns.EDNS0_EDE)
+		if !ok {
+			continue
+		}
+		if ede.InfoCode > 35 {
+			return true
+		}
+	}
+	return false
+}
+
+// Bounded batch; wait for all results or the shared Lua deadline.
 func resolverBatch(c *lua.Call) error {
 	table := c.Arg[*lua.Table](0)
 	if table.Len() < 1 || table.Len() > 3 {
@@ -89,19 +206,55 @@ func resolverBatch(c *lua.Call) error {
 	}
 	msg := c.Arg[*dns.Msg](1)
 	ci := c.Arg[ClientInfo](2)
-	answers := make([]*dns.Msg, len(resolvers))
-	var wg sync.WaitGroup
-	for i, resolver := range resolvers {
-		request := msg.Copy()
-		wg.Go(func() {
-			answer, err := resolver.r.Resolve(request, ci)
-			if err == nil && validResolverOPT(answer) {
-				answers[i] = answer
-			}
-		})
+	ctx := c.Context()
+	metrics := luaMetricsFrom(ctx)
+	if err := ctx.Err(); err != nil {
+		metrics.add(luaUpstreamTimeout)
+		return lua.Terminate(err)
 	}
-	wg.Wait()
-	if err := c.Context().Err(); err != nil {
+
+	type luaBatchResult struct {
+		index int
+		msg   *dns.Msg
+		err   error
+	}
+	// Buffered for every call so abandoned calls can send and exit after a
+	// timeout.
+	results := make(chan luaBatchResult, len(resolvers))
+	for i, resolver := range resolvers {
+		if err := ctx.Err(); err != nil {
+			metrics.add(luaUpstreamTimeout)
+			return lua.Terminate(err)
+		}
+		request := msg.Copy()
+		go func() {
+			if err := ctx.Err(); err != nil {
+				results <- luaBatchResult{i, nil, err}
+				return
+			}
+			answer, err := resolver.r.Resolve(request, ci)
+			results <- luaBatchResult{i, answer, err}
+		}()
+	}
+
+	answers := make([]*dns.Msg, len(resolvers))
+	for remaining := len(resolvers); remaining > 0; remaining-- {
+		select {
+		case <-ctx.Done():
+			metrics.add(luaUpstreamTimeout)
+			return lua.Terminate(ctx.Err())
+		case res := <-results:
+			if err := ctx.Err(); err != nil {
+				metrics.add(luaUpstreamTimeout)
+				return lua.Terminate(err)
+			}
+			if answer, err := luaUpstreamResult(metrics, res.msg, res.err); err == nil {
+				answers[res.index] = answer
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		metrics.add(luaUpstreamTimeout)
 		return lua.Terminate(err)
 	}
 	result := lua.NewTable(len(answers), 0)

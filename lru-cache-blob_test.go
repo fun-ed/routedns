@@ -276,3 +276,25 @@ func TestBlobKeyRegionDependsOnlyOnTheKey(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, first.keyRegion(), third.keyRegion())
 }
+
+func TestCacheBlobRejectsTrailingWire(t *testing.T) {
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	a := new(dns.Msg).SetReply(q)
+	a.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+	now := time.Now()
+	key := lruKeyFromQuery(q)
+	blob, err := newCacheBlob(key, &cacheAnswer{Msg: a, Timestamp: now, Expiry: now.Add(time.Hour)})
+	require.NoError(t, err)
+	blob = append(blob, 0)
+	_, err = blob.cacheAnswer()
+	require.ErrorIs(t, err, errTrailingData)
+	_, ok := blobFromFile(blob)
+	require.False(t, ok)
+	backend := NewMemoryBackend(MemoryBackendOptions{GCPeriod: time.Hour})
+	defer backend.Close()
+	backend.mu.Lock()
+	backend.lru.addKey(key, blob)
+	backend.mu.Unlock()
+	_, _, ok = backend.Lookup(q)
+	require.False(t, ok)
+}

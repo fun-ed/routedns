@@ -18,7 +18,12 @@ const (
 	maxResponseSize = 4 * dns.MaxMsgSize
 )
 
-var errMsgTooLarge = errors.New("message too large without compression")
+var (
+	errMsgTooLarge   = errors.New("message too large without compression")
+	errInvalidOPT    = errors.New("invalid OPT record layout")
+	errTrailingData  = errors.New("trailing bytes in DNS message")
+	errMalformedWire = errors.New("malformed DNS wire message")
+)
 
 // unpackMsg decodes a message of which the size without compression is within the
 // limit. Small messages are always decoded.
@@ -28,6 +33,134 @@ func unpackMsg(b []byte, limit int) (*dns.Msg, error) {
 	}
 	m := new(dns.Msg)
 	return m, m.Unpack(b)
+}
+
+// Strict response decoding is separate from client query framing, which retains
+// the existing listener-specific validation behavior.
+func unpackResponseMsg(b []byte) (*dns.Msg, error) {
+	m, err := unpackMsg(b, maxResponseSize)
+	if err != nil {
+		if m == nil {
+			return nil, err
+		}
+		return m, fmt.Errorf("%w: %w", errMalformedWire, err)
+	}
+	if err := validateWireMessage(b); err != nil {
+		return m, fmt.Errorf("%w: %w", errMalformedWire, err)
+	}
+	return m, nil
+}
+
+// validateWireMessage checks that b is exactly one DNS message. dns.Msg.Unpack
+// stops at the declared section counts, silently correcting counts that don't
+// match the wire and ignoring anything after them. This walks the same wire
+// with the dns unpack helpers so compression stays supported and work is
+// bounded by the message length, and rejects malformed OPT records as well.
+func validateWireMessage(b []byte) error {
+	if len(b) < 12 {
+		return errors.New("short DNS header")
+	}
+	var counts [4]int
+	for i := range counts {
+		counts[i] = int(binary.BigEndian.Uint16(b[4+2*i:]))
+	}
+	off := 12
+	for range counts[0] {
+		_, end, err := dns.UnpackDomainName(b, off)
+		if err != nil {
+			return err
+		}
+		if end <= off || end+4 > len(b) {
+			return errors.New("truncated question")
+		}
+		off = end + 4
+	}
+	seenOPT := false
+	for section, count := range counts[1:] {
+		for range count {
+			if off >= len(b) {
+				return errors.New("missing declared record")
+			}
+			rr, end, err := dns.UnpackRR(b, off)
+			if err != nil {
+				return err
+			}
+			if end <= off || end > len(b) {
+				return errors.New("invalid record length")
+			}
+			// A QUERY response must carry RDATA for these common typed RRs.
+			// DNS UPDATE and empty OPT (and opaque RR types) remain valid.
+			if b[2]&0x80 != 0 && (b[2]>>3)&0x0f == dns.OpcodeQuery && rr.Header().Rdlength == 0 {
+				switch rr.Header().Rrtype {
+				case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeDNAME, dns.TypeSOA, dns.TypeNS, dns.TypePTR, dns.TypeMX, dns.TypeTXT, dns.TypeSRV, dns.TypeDS, dns.TypeDNSKEY, dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeCAA, dns.TypeHTTPS, dns.TypeSVCB:
+					return errors.New("zero-length RDATA in typed QUERY response")
+				}
+			}
+			if reason := optLayoutError(rr, section, seenOPT); reason != "" {
+				return fmt.Errorf("%w: %s", errInvalidOPT, reason)
+			}
+			if rr.Header().Rrtype == dns.TypeOPT {
+				seenOPT = true
+			}
+			off = end
+		}
+	}
+	if off != len(b) {
+		return fmt.Errorf("%w: %d", errTrailingData, len(b)-off)
+	}
+	return nil
+}
+
+const (
+	invalidOPTType      = "opt-type"
+	invalidOPTSection   = "opt-section"
+	invalidOPTDuplicate = "opt-duplicate"
+	invalidOPTOwner     = "opt-owner"
+)
+
+// optLayoutError returns a bounded reason when rr is an OPT record that breaks
+// RFC 6891: only a single *dns.OPT with a root owner is allowed, in Additional.
+func optLayoutError(rr dns.RR, section int, seen bool) string {
+	if rr.Header().Rrtype != dns.TypeOPT {
+		return ""
+	}
+	if _, ok := rr.(*dns.OPT); !ok {
+		return invalidOPTType
+	}
+	if section != 2 {
+		return invalidOPTSection
+	}
+	if seen {
+		return invalidOPTDuplicate
+	}
+	if rr.Header().Name != "." {
+		return invalidOPTOwner
+	}
+	return ""
+}
+
+func invalidResolverOPT(msg *dns.Msg) string {
+	if msg == nil {
+		return ""
+	}
+	seen := false
+	for section, records := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range records {
+			if reason := optLayoutError(rr, section, seen); reason != "" {
+				return reason
+			}
+			if rr.Header().Rrtype == dns.TypeOPT {
+				seen = true
+			}
+		}
+	}
+	return ""
+}
+
+// RFC 6891 allows at most one OPT, with a root owner in Additional only.
+// Reject malformed replies before Lua can select a misleading last OPT.
+func validResolverOPT(msg *dns.Msg) bool {
+	return invalidResolverOPT(msg) == ""
 }
 
 // fitsUncompressed reports whether the records of a message are within the limit.

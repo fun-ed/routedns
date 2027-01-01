@@ -3,6 +3,7 @@ package rdns
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"strings"
 	"testing"
 
@@ -168,4 +169,150 @@ func TestUnpackMsg(t *testing.T) {
 	_, err = unpackMsg(b[:len(b)-1], maxResponseSize)
 	require.Error(t, err)
 	require.NotEqual(t, errMsgTooLarge, err)
+}
+
+func TestUnpackMsgWireStrict(t *testing.T) {
+	opt := func() *dns.OPT {
+		return &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}}
+	}
+	response := func(extra ...dns.RR) *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("example.com.", dns.TypeA)
+		m.Response = true
+		m.Compress = true
+		m.Answer = []dns.RR{
+			&dns.A{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IP{192, 0, 2, 1}},
+			&dns.A{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IP{192, 0, 2, 2}},
+		}
+		m.Extra = extra
+		return m
+	}
+	pack := func(t *testing.T, m *dns.Msg) []byte {
+		t.Helper()
+		b, err := m.Pack()
+		require.NoError(t, err)
+		return b
+	}
+
+	t.Run("valid compressed", func(t *testing.T) {
+		b := pack(t, response())
+		m, err := unpackResponseMsg(b)
+		require.NoError(t, err)
+		require.Len(t, m.Answer, 2)
+	})
+	t.Run("valid single OPT", func(t *testing.T) {
+		b := pack(t, response(opt()))
+		m, err := unpackResponseMsg(b)
+		require.NoError(t, err)
+		require.NotNil(t, m.IsEdns0())
+	})
+	t.Run("trailing byte", func(t *testing.T) {
+		b := append(pack(t, response()), 0)
+		_, err := unpackResponseMsg(b)
+		require.ErrorContains(t, err, "trailing bytes")
+	})
+	t.Run("declared answer count too high", func(t *testing.T) {
+		b := pack(t, response())
+		binary.BigEndian.PutUint16(b[6:8], 3)
+		_, err := unpackResponseMsg(b)
+		require.Error(t, err)
+	})
+	t.Run("declared answer count too low", func(t *testing.T) {
+		b := pack(t, response())
+		binary.BigEndian.PutUint16(b[6:8], 1)
+		_, err := unpackResponseMsg(b)
+		require.Error(t, err)
+	})
+	t.Run("declared question count too low", func(t *testing.T) {
+		b := pack(t, response())
+		binary.BigEndian.PutUint16(b[4:6], 0)
+		_, err := unpackResponseMsg(b)
+		require.Error(t, err)
+	})
+	t.Run("duplicate OPT", func(t *testing.T) {
+		b := pack(t, response(opt(), opt()))
+		_, err := unpackResponseMsg(b)
+		require.ErrorContains(t, err, "invalid OPT")
+	})
+	t.Run("non-root OPT owner", func(t *testing.T) {
+		nonroot := &dns.OPT{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeOPT, Class: 1232}}
+		b := pack(t, response(nonroot))
+		_, err := unpackResponseMsg(b)
+		require.ErrorContains(t, err, "invalid OPT")
+	})
+	t.Run("OPT in answer", func(t *testing.T) {
+		m := response()
+		m.Answer = append(m.Answer, opt())
+		b := pack(t, m)
+		_, err := unpackResponseMsg(b)
+		require.ErrorContains(t, err, "invalid OPT")
+	})
+	t.Run("OPT in authority", func(t *testing.T) {
+		m := response()
+		m.Ns = []dns.RR{opt()}
+		b := pack(t, m)
+		_, err := unpackResponseMsg(b)
+		require.ErrorContains(t, err, "invalid OPT")
+	})
+	t.Run("truncated with trailing byte keeps partial message", func(t *testing.T) {
+		m := response()
+		m.Truncated = true
+		b := append(pack(t, m), 0)
+		d, err := unpackResponseMsg(b)
+		require.Error(t, err)
+		require.NotNil(t, d)
+		require.True(t, d.Truncated)
+	})
+	t.Run("truncated cut record keeps partial message", func(t *testing.T) {
+		m := response()
+		m.Truncated = true
+		b := pack(t, m)
+		d, err := unpackResponseMsg(b[:len(b)-1])
+		require.Error(t, err)
+		require.NotNil(t, d)
+		require.True(t, d.Truncated)
+	})
+}
+
+func TestResolverOPTLayout(t *testing.T) {
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}}
+	nonroot := &dns.OPT{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeOPT, Class: 1232}}
+	address := &dns.A{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET}}
+	rfc3597 := &dns.RFC3597{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}}
+	cases := []struct {
+		name  string
+		msg   *dns.Msg
+		valid bool
+	}{
+		{"nil", nil, true},
+		{"absent", &dns.Msg{}, true},
+		{"one", &dns.Msg{Extra: []dns.RR{opt}}, true},
+		{"normal-additional", &dns.Msg{Extra: []dns.RR{address, opt}}, true},
+		{"duplicate", &dns.Msg{Extra: []dns.RR{opt, opt}}, false},
+		{"answer", &dns.Msg{Answer: []dns.RR{opt}}, false},
+		{"authority", &dns.Msg{Ns: []dns.RR{opt}}, false},
+		{"nonroot", &dns.Msg{Extra: []dns.RR{nonroot}}, false},
+		{"wrong-type", &dns.Msg{Extra: []dns.RR{rfc3597}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.valid, validResolverOPT(tc.msg))
+			if tc.valid && tc.msg != nil {
+				require.Empty(t, invalidResolverOPT(tc.msg))
+			} else if !tc.valid {
+				require.NotEmpty(t, invalidResolverOPT(tc.msg))
+			}
+		})
+	}
+}
+
+func TestUnpackResponseRejectsZeroRDATA(t *testing.T) {
+	for _, typ := range []uint16{dns.TypeTXT, dns.TypeMX, dns.TypeSOA, dns.TypeA} {
+		m := new(dns.Msg).SetReply(new(dns.Msg).SetQuestion("example.com.", typ))
+		m.Answer = []dns.RR{&dns.RFC3597{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: typ, Class: dns.ClassINET, Ttl: 60}}}
+		wire, err := m.Pack()
+		require.NoError(t, err)
+		_, err = unpackResponseMsg(wire)
+		require.ErrorContains(t, err, "zero-length RDATA")
+	}
 }

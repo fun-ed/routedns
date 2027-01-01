@@ -100,7 +100,8 @@ func (d *DNSClient) String() string {
 	return d.id
 }
 
-// The rest of a response that doesn't fit is lost.
+// Advertise at most 4096 bytes; receive one extra byte so an oversized
+// datagram cannot appear to be a valid 4096-byte prefix.
 const udpReadBufferSize = 4096
 
 // GenericDNSClient is a workaround for dns.Client not supporting custom dialers
@@ -147,7 +148,7 @@ func (d GenericDNSClient) Dial(address string) (*dns.Conn, error) {
 
 	var (
 		conn = &dns.Conn{
-			UDPSize: udpReadBufferSize,
+			UDPSize: udpReadBufferSize + 1,
 		}
 		err error
 	)

@@ -81,6 +81,9 @@ func decodeCacheAnswer(b []byte) (*cacheAnswer, error) {
 
 	// Unpack DNS message
 	msg := new(dns.Msg)
+	if err := validateWireMessage(b[headerSize:]); err != nil {
+		return nil, fmt.Errorf("invalid wire framing in cache record: %w", err)
+	}
 	if err := msg.Unpack(b[headerSize:]); err != nil {
 		return nil, fmt.Errorf("failed to unpack DNS message: %w", err)
 	}
@@ -177,6 +180,7 @@ func (b *redisBackend) Lookup(q *dns.Msg) (*dns.Msg, bool, bool) {
 
 	a, err := decodeRecord(valueBytes)
 	if err != nil {
+		cacheWireReject.Add("redis", 1)
 		Log.Error("failed to decode cache record from redis", "error", err)
 		return nil, false, false
 	}

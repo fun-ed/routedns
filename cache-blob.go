@@ -221,6 +221,9 @@ func (b cacheBlob) cacheAnswer() (*cacheAnswer, error) {
 		return nil, fmt.Errorf("cache record too short: %d bytes", len(b))
 	}
 	msg := new(dns.Msg)
+	if err := validateWireMessage(b.message()); err != nil {
+		return nil, fmt.Errorf("invalid wire framing in cache record: %w", err)
+	}
 	if err := msg.Unpack(b.message()); err != nil {
 		return nil, fmt.Errorf("failed to unpack DNS message: %w", err)
 	}

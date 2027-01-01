@@ -107,19 +107,21 @@ func (c *Pipeline) Resolve(q *dns.Msg) (*dns.Msg, error) {
 
 	// The response is decoded here, not in the reader. A large one would hold up the
 	// responses to other queries.
-	a, err := unpackMsg(r.b, maxResponseSize)
+	a, err := unpackResponseMsg(r.b)
 	if a == nil {
 		c.metrics.err.Add("unpack", 1)
 		return nil, err
 	}
 	if err != nil {
+		c.metrics.err.Add("unpack", 1)
 		Log.Warn("failed to read response", "addr", c.addr, "error", err, "qname", name)
 		// Only truncated replies may be passed to the transport fallback. A
 		// partially decoded complete reply can lose security-relevant OPT data.
 		if !a.Truncated {
-			c.metrics.err.Add("unpack", 1)
 			return nil, err
 		}
+		// Preserve only the header and question needed by the fallback.
+		a.Answer, a.Ns, a.Extra = nil, nil, nil
 	}
 	a.Id = r.origID // Fix the query ID in the answer to match the query
 	c.metrics.response.Add(rCode(a), 1)
@@ -257,6 +259,14 @@ func (c *Pipeline) start() {
 				if req == nil {
 					c.metrics.err.Add("unexpected_a", 1)
 					log.Warn("unexpected answer received, ignoring", "qid", h.Id)
+					continue
+				}
+				// GenericDNSClient leaves a sentinel byte beyond the advertised UDP
+				// ceiling. A full sentinel-sized datagram may have been clipped.
+				_, datagram := conn.Conn.(net.PacketConn)
+				if datagram && conn.LocalAddr().Network() != "unix" && conn.UDPSize == udpReadBufferSize+1 && len(b) > udpReadBufferSize {
+					c.metrics.err.Add("oversize_datagram", 1)
+					req.markDone(nil, errMalformedWire)
 					continue
 				}
 				req.markDone(b, nil)

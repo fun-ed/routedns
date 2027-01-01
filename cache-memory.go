@@ -104,7 +104,14 @@ func (b *memoryBackend) Lookup(q *dns.Msg) (*dns.Msg, bool, bool) {
 	// Unpacking yields a message owned by this caller, so later elements in
 	// the chain can modify it without affecting the cached original.
 	answer := new(dns.Msg)
+	if err := validateWireMessage(blob.message()); err != nil {
+		cacheWireReject.Add("memory", 1)
+		Log.Warn("invalid wire framing in cache record", "error", err)
+		b.Evict(q)
+		return nil, false, false
+	}
 	if err := answer.Unpack(blob.message()); err != nil {
+		cacheWireReject.Add("memory", 1)
 		Log.Warn("failed to decode cache record", "error", err)
 		b.Evict(q)
 		return nil, false, false

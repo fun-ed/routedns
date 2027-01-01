@@ -69,3 +69,7 @@ output-format = "text"
 ```
 
 Example config files: [syslog.toml](../cmd/routedns/example-config/query-log.toml)
+
+### BlahDNS fork upstream and cache integrity metrics
+
+`routedns.lua.<id>.upstream` counts fixed outcomes: `timeout` (Lua deadline), `provider_timeout`, `malformed_opt`, `malformed_wire`, `trailing_data`, `upstream_error`, `nil_response`, and `ede_unregistered`. `routedns.lua.<id>.ede_codes` counts IANA codes 0–35 and an `other` bucket. These are group-level observations (including cache-backed votes), not policy verdicts or provider-level failure rates. `routedns.cache.<id>.reject` counts decoded OPT layout rejections; `routedns.cache.backend.wire_reject` counts corrupt wire data rejected by memory, Redis or raw file backends. No queried names or client identifiers appear in these labels.

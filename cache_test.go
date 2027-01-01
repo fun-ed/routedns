@@ -660,3 +660,177 @@ func TestCacheNameCase(t *testing.T) {
 		}
 	}
 }
+
+func duplicateOPTAnswer(q *dns.Msg) *dns.Msg {
+	a := new(dns.Msg).SetReply(q)
+	a.Answer = []dns.RR{&dns.A{
+		Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.IP{203, 0, 113, 1},
+	}}
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}}
+	a.Extra = []dns.RR{opt, opt}
+	return a
+}
+
+// Simulate an externally supplied CacheBackend returning a malformed decoded message.
+type malformedLookupBackend struct {
+	CacheBackend
+	poison *dns.Msg
+}
+
+func (b *malformedLookupBackend) Lookup(q *dns.Msg) (*dns.Msg, bool, bool) {
+	if b.poison != nil && b.poison.Question[0].Name == q.Question[0].Name {
+		a := b.poison
+		b.poison = nil
+		return a, false, true
+	}
+	return b.CacheBackend.Lookup(q)
+}
+
+func TestCacheRejectsMalformedOPTHit(t *testing.T) {
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	backend := &malformedLookupBackend{CacheBackend: NewMemoryBackend(MemoryBackendOptions{}), poison: duplicateOPTAnswer(q)}
+	defer backend.Close()
+	r := &TestResolver{ResolveFunc: func(q *dns.Msg, _ ClientInfo) (*dns.Msg, error) {
+		a := new(dns.Msg).SetReply(q)
+		a.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.IP{192, 0, 2, 1},
+		}}
+		return a, nil
+	}}
+	c := NewCache("test-cache-opt-hit", r, CacheOptions{Backend: backend})
+	before := metricValue(c.metrics.reject, "hit-opt-duplicate")
+
+	a, err := c.Resolve(q, ClientInfo{})
+	require.NoError(t, err)
+	require.Equal(t, 1, r.HitCount())
+	require.Equal(t, net.IP{192, 0, 2, 1}, a.Answer[0].(*dns.A).A)
+	require.Equal(t, before+1, metricValue(c.metrics.reject, "hit-opt-duplicate"))
+
+	a, err = c.Resolve(q, ClientInfo{})
+	require.NoError(t, err)
+	require.Equal(t, 1, r.HitCount())
+	require.Equal(t, net.IP{192, 0, 2, 1}, a.Answer[0].(*dns.A).A)
+}
+
+func TestCacheRejectsMalformedOPTAdmission(t *testing.T) {
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	backend := &testCacheBackend{}
+	r := &TestResolver{ResolveFunc: func(q *dns.Msg, _ ClientInfo) (*dns.Msg, error) {
+		return duplicateOPTAnswer(q), nil
+	}}
+	c := NewCache("test-cache-opt-admission", r, CacheOptions{Backend: backend})
+	before := metricValue(c.metrics.reject, "admission-opt-duplicate")
+
+	for range 2 {
+		a, err := c.Resolve(q, ClientInfo{})
+		require.NoError(t, err)
+		require.NotNil(t, a)
+	}
+	require.Equal(t, 2, r.HitCount())
+	require.Empty(t, backend.stored)
+	require.Equal(t, before+2, metricValue(c.metrics.reject, "admission-opt-duplicate"))
+}
+
+func TestCacheRejectsMalformedOPTQuery(t *testing.T) {
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}}
+	q.Extra = []dns.RR{opt, opt}
+	cached := new(dns.Msg).SetReply(q)
+	cached.Answer = []dns.RR{testTTLRecord(60)}
+	backend := &testCacheBackend{answer: cached}
+	r := &TestResolver{ResolveFunc: func(q *dns.Msg, _ ClientInfo) (*dns.Msg, error) {
+		a := new(dns.Msg).SetReply(q)
+		a.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.IP{192, 0, 2, 1},
+		}}
+		return a, nil
+	}}
+	c := NewCache("test-cache-opt-query", r, CacheOptions{Backend: backend})
+	before := metricValue(c.metrics.reject, "query-opt-duplicate")
+
+	a, err := c.Resolve(q, ClientInfo{})
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	require.Equal(t, 1, r.HitCount())
+	require.Empty(t, backend.stored)
+	require.Equal(t, before+1, metricValue(c.metrics.reject, "query-opt-duplicate"))
+}
+
+func TestCacheRejectsMalformedOPTQueryType(t *testing.T) {
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	q.Extra = []dns.RR{&dns.RFC3597{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}}}
+	r := &TestResolver{ResolveFunc: func(q *dns.Msg, _ ClientInfo) (*dns.Msg, error) {
+		return new(dns.Msg).SetReply(q), nil
+	}}
+	c := NewCache("test-cache-opt-query-type", r, CacheOptions{Backend: &testCacheBackend{}})
+	before := metricValue(c.metrics.reject, "query-opt-type")
+
+	a, err := c.Resolve(q, ClientInfo{})
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	require.Equal(t, 1, r.HitCount())
+	require.Equal(t, before+1, metricValue(c.metrics.reject, "query-opt-type"))
+}
+
+func TestCacheRejectsMalformedOPTPrefetch(t *testing.T) {
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	cached := new(dns.Msg).SetReply(q)
+	cached.Answer = []dns.RR{testTTLRecord(9)}
+	backend := &testCacheBackend{answer: cached, prefetchEligible: true}
+	r := &TestResolver{ResolveFunc: func(q *dns.Msg, _ ClientInfo) (*dns.Msg, error) {
+		return duplicateOPTAnswer(q), nil
+	}}
+	c := NewCache("test-cache-opt-prefetch", r, CacheOptions{Backend: backend, PrefetchTrigger: 10})
+	before := metricValue(c.metrics.reject, "prefetch-opt-duplicate")
+
+	synctest.Test(t, func(t *testing.T) {
+		a, err := c.Resolve(q, ClientInfo{})
+		require.NoError(t, err)
+		require.Equal(t, cached, a)
+		synctest.Wait()
+		require.Equal(t, 1, r.HitCount())
+		require.Empty(t, backend.stored)
+	})
+	require.Equal(t, before+1, metricValue(c.metrics.reject, "prefetch-opt-duplicate"))
+}
+
+func TestCacheRejectsMalformedOPTHarden(t *testing.T) {
+	q := new(dns.Msg)
+	q.SetQuestion("www.gone.test.", dns.TypeA)
+	parentQ := new(dns.Msg)
+	parentQ.SetQuestion("gone.test.", dns.TypeA)
+	backend := &malformedLookupBackend{CacheBackend: NewMemoryBackend(MemoryBackendOptions{})}
+	defer backend.Close()
+	soa, err := dns.NewRR("test. 60 IN SOA ns.test. admin.test. 1 2 3 4 60")
+	require.NoError(t, err)
+	poison := new(dns.Msg).SetReply(parentQ)
+	poison.Rcode = dns.RcodeNameError
+	poison.Ns = []dns.RR{soa}
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}}
+	poison.Extra = []dns.RR{opt, opt}
+	backend.poison = poison
+	r := &TestResolver{ResolveFunc: func(q *dns.Msg, _ ClientInfo) (*dns.Msg, error) {
+		a := new(dns.Msg).SetReply(q)
+		a.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.IP{192, 0, 2, 1},
+		}}
+		return a, nil
+	}}
+	c := NewCache("test-cache-opt-harden", r, CacheOptions{HardenBelowNXDOMAIN: true, Backend: backend})
+	before := metricValue(c.metrics.reject, "harden-opt-duplicate")
+
+	a, err := c.Resolve(q, ClientInfo{})
+	require.NoError(t, err)
+	require.Equal(t, dns.RcodeSuccess, a.Rcode)
+	require.Equal(t, 1, r.HitCount())
+	require.Equal(t, before+1, metricValue(c.metrics.reject, "harden-opt-duplicate"))
+}

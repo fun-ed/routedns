@@ -137,7 +137,12 @@ func blobFromFile(blob cacheBlob) (lruKey, bool) {
 	}
 	// Unpack once here so a corrupt message is kept out of the cache rather
 	// than taking up an entry until the lookup that finds it evicts it.
+	if err := validateWireMessage(blob.message()); err != nil {
+		cacheWireReject.Add("file", 1)
+		return lruKey{}, false
+	}
 	if err := new(dns.Msg).Unpack(blob.message()); err != nil {
+		cacheWireReject.Add("file", 1)
 		return lruKey{}, false
 	}
 	key := blob.key()

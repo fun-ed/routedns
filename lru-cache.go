@@ -120,7 +120,12 @@ func (r cacheItemJSON) toCacheBlob() (cacheBlob, bool) {
 	if r.Key.Question.Name == "" || len(r.Answer.Msg) == 0 {
 		return nil, false
 	}
+	if err := validateWireMessage(r.Answer.Msg); err != nil {
+		cacheWireReject.Add("file", 1)
+		return nil, false
+	}
 	if err := new(dns.Msg).Unpack(r.Answer.Msg); err != nil {
+		cacheWireReject.Add("file", 1)
 		return nil, false
 	}
 	blob, err := newCacheBlobFromWire(r.Key, &cacheAnswer{
