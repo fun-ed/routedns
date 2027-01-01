@@ -35,6 +35,9 @@ func resolverResolve(c *lua.Call) error {
 	ci := c.Arg[ClientInfo](2)
 
 	resp, err := r.r.Resolve(msg, ci)
+	if !validResolverOPT(resp) {
+		resp, err = nil, fmt.Errorf("invalid upstream OPT record layout")
+	}
 
 	// The upstream query isn't interrupted at the deadline, so end the
 	// script once it returns past it, rather than at the interpreter's next
@@ -48,6 +51,27 @@ func resolverResolve(c *lua.Call) error {
 		return c.Return2(resp, &luaError{err})
 	}
 	return c.Return2(resp, (*luaError)(nil))
+}
+
+// RFC 6891 allows at most one OPT, with a root owner in Additional only.
+// Reject malformed replies before Lua can select a misleading last OPT.
+func validResolverOPT(msg *dns.Msg) bool {
+	if msg == nil {
+		return true
+	}
+	seen := false
+	for section, records := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range records {
+			if rr.Header().Rrtype != dns.TypeOPT {
+				continue
+			}
+			if _, ok := rr.(*dns.OPT); !ok || section != 2 || seen || rr.Header().Name != "." {
+				return false
+			}
+			seen = true
+		}
+	}
+	return true
 }
 
 // Experimental bounded batch; wait for every result before returning to Lua.
@@ -71,7 +95,7 @@ func resolverBatch(c *lua.Call) error {
 		request := msg.Copy()
 		wg.Go(func() {
 			answer, err := resolver.r.Resolve(request, ci)
-			if err == nil {
+			if err == nil && validResolverOPT(answer) {
 				answers[i] = answer
 			}
 		})

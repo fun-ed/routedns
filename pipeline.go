@@ -113,9 +113,13 @@ func (c *Pipeline) Resolve(q *dns.Msg) (*dns.Msg, error) {
 		return nil, err
 	}
 	if err != nil {
-		// It's possible the response can't be correctly parsed (like a truncated one for
-		// example), but we do have a response. In this case, return it and carry on.
 		Log.Warn("failed to read response", "addr", c.addr, "error", err, "qname", name)
+		// Only truncated replies may be passed to the transport fallback. A
+		// partially decoded complete reply can lose security-relevant OPT data.
+		if !a.Truncated {
+			c.metrics.err.Add("unpack", 1)
+			return nil, err
+		}
 	}
 	a.Id = r.origID // Fix the query ID in the answer to match the query
 	c.metrics.response.Add(rCode(a), 1)
