@@ -73,3 +73,18 @@ Example config files: [syslog.toml](../cmd/routedns/example-config/query-log.tom
 ### BlahDNS fork upstream and cache integrity metrics
 
 `routedns.lua.<id>.upstream` counts fixed outcomes: `timeout` (Lua deadline), `provider_timeout`, `malformed_opt`, `malformed_wire`, `trailing_data`, `upstream_error`, `nil_response`, and `ede_unregistered`. `routedns.lua.<id>.ede_codes` counts IANA codes 0–35 and an `other` bucket. These are group-level observations (including cache-backed votes), not policy verdicts or provider-level failure rates. `routedns.cache.<id>.reject` counts decoded OPT layout rejections; `routedns.cache.backend.wire_reject` counts corrupt wire data rejected by memory, Redis or raw file backends. No queried names or client identifiers appear in these labels.
+
+### Native Prometheus endpoint (BlahDNS fork R8)
+
+The existing HTTPS admin listener also serves `GET /metrics` in Prometheus text format. It shares the listener's TLS and `allowed-net` controls. Keep the admin listener on loopback when a local vmagent scrapes it. `/routedns/vars` remains available.
+
+| Counter family | Labels |
+| --- | --- |
+| `routedns_upstream_outcomes_total` | `group`, `reason` |
+| `routedns_upstream_ede_total` | `group`, `ede` (0–35, other) |
+| `routedns_cache_reject_total` | `group`, `reason` (path and OPT reason) |
+| `routedns_cache_backend_wire_reject_total` | `backend` |
+| `routedns_dns_queries_total` | `listener` |
+| `routedns_dns_responses_total` | `listener`, `rcode` (recognized codes) |
+
+Only configured IDs and enumerated counter keys are exported. Zero-valued buckets for registered maps are emitted before the first event. Unrecognized expvar keys remain available in the JSON endpoint. Scrapers should use counter rates and track `up` separately. Restarting RouteDNS resets counters. A Lua group outcome is not a provider-specific attribution or a final policy verdict.

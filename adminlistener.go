@@ -60,6 +60,7 @@ func NewAdminListener(id, addr string, opt AdminListenerOptions) (*AdminListener
 	// Serve metrics.
 	mux := http.NewServeMux()
 	mux.Handle("/routedns/vars", expvar.Handler())
+	mux.HandleFunc("/metrics", servePrometheus)
 
 	return &AdminListener{
 		id:      id,
