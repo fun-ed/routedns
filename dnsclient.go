@@ -1,6 +1,7 @@
 package rdns
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/netip"
@@ -81,6 +82,11 @@ func NewDNSClient(id, endpoint, network string, opt DNSClientOptions) (*DNSClien
 
 // Resolve a DNS query.
 func (d *DNSClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return d.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext is Resolve bounded by the caller's context.
+func (d *DNSClient) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	// Packing a message is not always a read-only operation, make a copy
 	q = q.Copy()
 	log := logger(d.id, q, ci)
@@ -93,7 +99,7 @@ func (d *DNSClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 
 	// Remove padding before sending over the wire in plain
 	stripPadding(q)
-	return d.pipeline.Resolve(q)
+	return d.pipeline.ResolveContext(ctx, q)
 }
 
 func (d *DNSClient) String() string {

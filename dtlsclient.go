@@ -107,6 +107,11 @@ func NewDTLSClient(id, endpoint string, opt DTLSClientOptions) (*DTLSClient, err
 
 // Resolve a DNS query.
 func (d *DTLSClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return d.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext is Resolve bounded by the caller's context.
+func (d *DTLSClient) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	// Packing a message is not always a read-only operation, make a copy
 	q = q.Copy()
 
@@ -120,7 +125,7 @@ func (d *DTLSClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 
 	// Add padding to the query before sending over TLS
 	padQuery(q)
-	return d.pipeline.Resolve(q)
+	return d.pipeline.ResolveContext(ctx, q)
 }
 
 func (d *DTLSClient) String() string {

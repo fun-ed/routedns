@@ -1,6 +1,7 @@
 package rdns
 
 import (
+	"context"
 	"net"
 	"sync"
 	"time"
@@ -59,6 +60,15 @@ func NewClientBlocklist(id string, resolver Resolver, opt ClientBlocklistOptions
 // REFUSED if the client IP is on the blocklist (or not on it if inverted), or sends the
 // query to an alternative resolver if one is configured.
 func (r *ClientBlocklist) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return r.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext forwards the caller's context to the selected resolver. Local
+// blocklist answers do not use it.
+func (r *ClientBlocklist) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ip := ci.SourceIP
 
 	// Use the ECS IP if one is available and useECS is set
@@ -73,7 +83,7 @@ func (r *ClientBlocklist) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	// let the query through rather than risk matching (or panicking) on nil.
 	if ip == nil {
 		r.metrics.allowed.Add(1)
-		return r.resolver.Resolve(q, ci)
+		return resolveWithContext(ctx, r.resolver, q, ci)
 	}
 
 	if match, ok := r.match(ip); ok != r.Inverted {
@@ -89,14 +99,14 @@ func (r *ClientBlocklist) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 			log.With(
 				slog.String("resolver", r.BlocklistResolver.String()),
 			).Debug("blocking client, forwarding to blocklist-resolver")
-			return r.BlocklistResolver.Resolve(q, ci)
+			return resolveWithContext(ctx, r.BlocklistResolver, q, ci)
 		}
 		log.Debug("blocking client")
 		return refused(q), nil
 	}
 
 	r.metrics.allowed.Add(1)
-	return r.resolver.Resolve(q, ci)
+	return resolveWithContext(ctx, r.resolver, q, ci)
 }
 
 func (r *ClientBlocklist) String() string {

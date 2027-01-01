@@ -204,6 +204,18 @@ func NewDoHClient(id, endpoint string, opt DoHClientOptions) (*DoHClient, error)
 
 // Resolve a DNS query.
 func (d *DoHClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return d.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext is Resolve bounded by the caller's context. Cancellation
+// cancels this HTTP request's context.
+func (d *DoHClient) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Packing a message is not always a read-only operation, make a copy
 	q = q.Copy()
 	log := logger(d.id, q, ci)
@@ -226,7 +238,7 @@ func (d *DoHClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 
 	d.metrics.query.Add(1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), d.opt.QueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.opt.QueryTimeout)
 	defer cancel()
 
 	// Build a DoH request and execute it

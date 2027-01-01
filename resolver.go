@@ -1,6 +1,7 @@
 package rdns
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/miekg/dns"
@@ -18,6 +19,23 @@ import (
 type Resolver interface {
 	Resolve(*dns.Msg, ClientInfo) (*dns.Msg, error)
 	fmt.Stringer
+}
+
+// ContextResolver is implemented by resolvers that can stop foreground work
+// when the caller's context is cancelled. The query belongs to the caller in
+// the same way as for Resolver.
+type ContextResolver interface {
+	Resolver
+	ResolveContext(context.Context, *dns.Msg, ClientInfo) (*dns.Msg, error)
+}
+
+// resolveWithContext uses the context-aware entry point when r has one, and
+// keeps legacy resolvers working unchanged.
+func resolveWithContext(ctx context.Context, r Resolver, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if cr, ok := r.(ContextResolver); ok {
+		return cr.ResolveContext(ctx, q, ci)
+	}
+	return r.Resolve(q, ci)
 }
 
 // withEDNS0 returns a query that has EDNS0, which is a copy if it has to be added. Without it,

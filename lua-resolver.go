@@ -82,8 +82,8 @@ func resolverResolve(c *lua.Call) error {
 	}
 
 	resp, err := luaResolveUpstream(ctx, r.r, msg, ci)
-	// Resolver.Resolve has no context, so a call that passes the deadline is
-	// left to finish in the background; end the script now rather than at the
+	// A legacy Resolver.Resolve call that passes the deadline is left to
+	// finish in the background; end the script now rather than at the
 	// interpreter's next check, which can be a thousand more queries away.
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		metrics.add(luaUpstreamTimeout)
@@ -99,12 +99,13 @@ func resolverResolve(c *lua.Call) error {
 }
 
 // luaResolveUpstream runs one upstream call and waits for it no longer than
-// the script's context allows. Resolver.Resolve can't be cancelled, so after
-// a timeout at most this one call remains in flight; the buffered channel lets
-// its goroutine exit when it returns.
+// the script's context allows. Context-aware resolvers receive the context;
+// legacy Resolver implementations can't be cancelled, so after a timeout at
+// most this one call remains in flight; the buffered channel lets its
+// goroutine exit when it returns.
 func luaResolveUpstream(ctx context.Context, r Resolver, msg *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	if ctx.Done() == nil { // no configured timeout
-		return r.Resolve(msg, ci)
+		return resolveWithContext(ctx, r, msg, ci)
 	}
 	type result struct {
 		msg *dns.Msg
@@ -117,7 +118,7 @@ func luaResolveUpstream(ctx context.Context, r Resolver, msg *dns.Msg, ci Client
 			ch <- result{nil, err}
 			return
 		}
-		resp, err := r.Resolve(request, ci)
+		resp, err := resolveWithContext(ctx, r, request, ci)
 		ch <- result{resp, err}
 	}()
 	select {
@@ -232,7 +233,7 @@ func resolverBatch(c *lua.Call) error {
 				results <- luaBatchResult{i, nil, err}
 				return
 			}
-			answer, err := resolver.r.Resolve(request, ci)
+			answer, err := resolveWithContext(ctx, resolver.r, request, ci)
 			results <- luaBatchResult{i, answer, err}
 		}()
 	}

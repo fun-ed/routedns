@@ -33,7 +33,7 @@ func NewLua(id string, opt LuaOptions, resolvers ...Resolver) (*Lua, error) {
 
 	// Loading runs the top level of the script and freezes what it built, so
 	// that every query can share the one script.
-	ctx, cancel := r.context()
+	ctx, cancel := r.context(context.Background())
 	defer cancel()
 	script, err := rt.Load(ctx, id, opt.Script)
 	if err != nil {
@@ -49,6 +49,12 @@ func NewLua(id string, opt LuaOptions, resolvers ...Resolver) (*Lua, error) {
 }
 
 func (r *Lua) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return r.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext runs the script bounded by both the caller's context and the
+// configured timeout.
+func (r *Lua) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	log := logger(r.id, q, ci)
 
 	// The script is handed the query to read, to pass on and to change as it
@@ -56,7 +62,7 @@ func (r *Lua) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	// nothing next to running a script.
 	q = q.Copy()
 
-	ctx, cancel := r.context()
+	ctx, cancel := r.context(ctx)
 	defer cancel()
 
 	// Call the "Resolve" function in the script, which returns an answer and
@@ -72,14 +78,17 @@ func (r *Lua) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	return ret.First, nil
 }
 
-// context bounds a run of the script by the configured timeout. The
-// interpreter checks for cancellation between instructions, so a loop with no
-// exit is cut off. Native resolver calls wait on the same deadline and return
-// at it; an upstream Resolver has no context, so its call can finish in the
-// background.
-func (r *Lua) context() (context.Context, context.CancelFunc) {
+// context bounds a run of the script by the configured timeout and the caller's
+// context. The interpreter checks for cancellation between instructions, so a
+// loop with no exit is cut off. Native resolver calls wait on the same deadline
+// and return at it; an upstream Resolver without a context-aware call can
+// finish in the background.
+func (r *Lua) context(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	var (
-		ctx    context.Context    = context.Background()
+		ctx    context.Context    = parent
 		cancel context.CancelFunc = func() {}
 	)
 	if r.opt.Timeout >= 0 {

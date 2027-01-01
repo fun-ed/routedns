@@ -1,6 +1,8 @@
 package rdns
 
 import (
+	"context"
+
 	"github.com/miekg/dns"
 )
 
@@ -32,15 +34,27 @@ func NewTruncateRetry(id string, resolver, retryResolver Resolver, opt TruncateR
 // Resolve a DNS query by first resolving it upstream, if the response is truncated, the
 // retry resolver is used to resolve the same query again.
 func (r *TruncateRetry) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
-	a, err := r.resolver.Resolve(q, ci)
+	return r.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext forwards the same context through the primary and fallback
+// resolvers.
+func (r *TruncateRetry) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a, err := resolveWithContext(ctx, r.resolver, q, ci)
 	if err != nil || a == nil {
 		return a, err
 	}
 
 	// Retry the same query on the other resolver if the first one returned a truncated response.
 	if a.Truncated {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		logger(r.id, q, ci).Debug("truncated response, forwarding to retry-resolver", "resolver", r.retryResolver)
-		a, err = r.retryResolver.Resolve(q, ci)
+		a, err = resolveWithContext(ctx, r.retryResolver, q, ci)
 	}
 	return a, err
 }

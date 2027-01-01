@@ -1,6 +1,7 @@
 package rdns
 
 import (
+	"context"
 	"expvar"
 	"fmt"
 
@@ -46,6 +47,14 @@ func NewRouter(id string) *Router {
 
 // Resolve a request by routing it to the right resolved based on the routes setup in the router.
 func (r *Router) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return r.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext forwards the caller's context to the selected route.
+func (r *Router) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	question := q.Question[0]
 	log := logger(r.id, q, ci)
 	for _, route := range r.routes {
@@ -56,7 +65,7 @@ func (r *Router) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 			"route", route.String(),
 			"resolver", route.resolver.String())
 		r.metrics.route.Add(route.resolver.String(), 1)
-		a, err := route.resolver.Resolve(q, ci)
+		a, err := resolveWithContext(ctx, route.resolver, q, ci)
 		if err != nil {
 			r.metrics.failure.Add(route.resolver.String(), 1)
 		}

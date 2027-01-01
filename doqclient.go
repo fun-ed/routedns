@@ -163,6 +163,18 @@ func NewDoQClient(id, endpoint string, opt DoQClientOptions) (*DoQClient, error)
 
 // Resolve a DNS query.
 func (d *DoQClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return d.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext is Resolve bounded by the caller's context. Cancellation
+// cancels only this query's stream, without closing shared connections.
+func (d *DoQClient) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	logger(d.id, q, ci).Debug("querying upstream resolver",
 		"resolver", d.endpoint,
 		"upstream-protocol", "doq",
@@ -193,8 +205,9 @@ func (d *DoQClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	// Pad the query (RFC 9250 5.4)
 	padQuery(qc)
 
+	parent := ctx
 	deadlineTime := time.Now().Add(d.DoQClientOptions.QueryTimeout)
-	ctx, cancel := context.WithDeadline(context.Background(), deadlineTime)
+	ctx, cancel := context.WithDeadline(parent, deadlineTime)
 	defer cancel()
 
 	// Encode the query. Some records without data can be encoded, but not decoded
@@ -229,6 +242,9 @@ func (d *DoQClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	}
 	if err != nil {
 		d.metrics.err.Add("resolve", 1)
+		if parentErr := parentContextError(parent); parentErr != nil {
+			err = parentErr
+		}
 		return nil, err
 	}
 
@@ -241,13 +257,13 @@ func (d *DoQClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 		}
 	}
 	replaySafe := isReplayableOpcode(qc.Opcode)
-	resp, stage, err := d.exchange(ctx, conn, rAddr, b, replaySafe)
-	if errors.Is(err, quic.Err0RTTRejected) {
+	resp, stage, err := d.exchange(parent, ctx, conn, rAddr, b, replaySafe)
+	if errors.Is(err, quic.Err0RTTRejected) && parentContextError(parent) == nil {
 		// The server discarded the query along with the rest of the 0-RTT
 		// data, so it is safe to send again. After the handshake this time:
 		// the query may move off a full connection onto a new one, which
 		// could reject 0-RTT data too.
-		resp, stage, err = d.exchange(ctx, conn, rAddr, b, false)
+		resp, stage, err = d.exchange(parent, ctx, conn, rAddr, b, false)
 	}
 	if lost := (*doqConnLostError)(nil); errors.As(err, &lost) && replaySafe && ctx.Err() == nil {
 		// The connection died under the query, for example because the server
@@ -258,7 +274,7 @@ func (d *DoQClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 		// retry above, not as 0-RTT data: the new connection may be with an
 		// instance that rejects the session ticket.
 		d.log.Debug("connection lost, retrying query on a new connection", "error", err)
-		resp, stage, err = d.exchange(ctx, conn, rAddr, b, false)
+		resp, stage, err = d.exchange(parent, ctx, conn, rAddr, b, false)
 	}
 	if err != nil {
 		d.metrics.err.Add(stage, 1)
@@ -302,8 +318,20 @@ func (d *DoQClient) String() string {
 
 // exchange sends the length-prefixed query on a new stream and returns the
 // response without its prefix. On failure it also returns the stage that
-// failed, for the error metric.
-func (d *DoQClient) exchange(ctx context.Context, conn *quicConnection, rAddr *net.UDPAddr, query []byte, replaySafe bool) (resp []byte, stage string, err error) {
+// failed, for the error metric. parent is the caller's context; ctx also
+// carries the query timeout.
+func (d *DoQClient) exchange(parent, ctx context.Context, conn *quicConnection, rAddr *net.UDPAddr, query []byte, replaySafe bool) (resp []byte, stage string, err error) {
+	// Report the caller's cancellation even when the stream error arrived first.
+	defer func() {
+		if err != nil {
+			if parentErr := parentContextError(parent); parentErr != nil {
+				err = parentErr
+			}
+		}
+	}()
+	if err := parentContextError(parent); err != nil {
+		return nil, "getstream", err
+	}
 	stream, qc, early, err := conn.getStream(ctx, rAddr, replaySafe, d.log)
 	if err != nil {
 		return nil, "getstream", err
@@ -320,16 +348,19 @@ func (d *DoQClient) exchange(ctx context.Context, conn *quicConnection, rAddr *n
 		case !isLimitCloseError(err) && (qc.Context().Err() != nil || isConnClosedError(err)):
 			// The connection itself is gone, not just this query.
 			err = &doqConnLostError{err: err}
-		case isNetTimeout(err) && silentFor(qc, received, start):
+		case isSilentTimeout(err, parent) && silentFor(qc, received, start):
 			// Not a single packet from the server for several round trips, not
 			// even an ACK for the query: it has lost the connection without
 			// telling us, as a server does that restarted and sends no stateless
 			// resets. quic-go would keep it until its idle timeout and every
-			// query until then would time out too. Replace it now.
+			// query until then would time out too. Replace it now. An explicit
+			// caller cancellation is not evidence about the server; a caller
+			// deadline still is if the server stayed silent.
 			d.log.Debug("no packets from the server during the query, replacing the connection")
 			conn.retire(qc, rAddr, d.log)
 		}
 	}()
+	writeClosed := false
 	defer func() {
 		// Always stop reading, or the connection keeps the stream until its end
 		// was read. Unread data in it takes up the flow control window that all
@@ -342,21 +373,42 @@ func (d *DoQClient) exchange(ctx context.Context, conn *quicConnection, rAddr *n
 		// Tell the server to drop a query that failed, which frees its stream
 		// for another one.
 		stream.CancelRead(DOQRequestCancelled)
-		// Not for a stream opened before the handshake completed: if the server
-		// rejects 0-RTT, quic-go reuses its ID for a later stream, and since this
-		// one had finished writing, CancelWrite would still send a RESET_STREAM,
-		// which the server applies to that later stream.
-		if !early {
+		// Not for an early stream that has already called Close: if the server
+		// rejects 0-RTT, quic-go reuses its ID for a later stream, and CancelWrite
+		// after Close would still send a RESET_STREAM, which the server applies
+		// to that later stream. An unfinished early stream has shutdownErr set on
+		// a rejected 0-RTT (making CancelWrite a no-op), while on an accepted
+		// handshake CancelWrite is needed to release it.
+		if shouldCancelWriteOnError(early, writeClosed) {
 			stream.CancelWrite(DOQRequestCancelled)
 		}
 	}()
+	stopCancel := context.AfterFunc(parent, func() {
+		stream.CancelRead(DOQRequestCancelled)
+		if early {
+			// An early stream's ID may be reused after a rejected 0-RTT, so
+			// don't send RESET_STREAM; a past write deadline unblocks Write.
+			_ = stream.SetWriteDeadline(time.Now())
+			return
+		}
+		stream.CancelWrite(DOQRequestCancelled)
+	})
+	defer stopCancel()
 	deadline, _ := ctx.Deadline()
 
 	// Write the query into the stream and close it. Only one stream per query/response
 	_ = stream.SetWriteDeadline(deadline)
+	if parent.Err() != nil {
+		// The cancellation callback may have run before this deadline was set.
+		if early {
+			_ = stream.SetWriteDeadline(time.Now())
+		}
+		return nil, "write", parent.Err()
+	}
 	if _, err = stream.Write(query); err != nil {
 		return nil, "write", err
 	}
+	writeClosed = true
 	if err = stream.Close(); err != nil {
 		return nil, "close", err
 	}
@@ -375,6 +427,35 @@ func (d *DoQClient) exchange(ctx context.Context, conn *quicConnection, rAddr *n
 		return nil, "read", err
 	}
 	return b, "", nil
+}
+
+// shouldCancelWriteOnError reports whether a failed query should call
+// CancelWrite. An early 0-RTT stream that already called Close must not, since
+// a rejected 0-RTT reuses its stream ID.
+func shouldCancelWriteOnError(early, writeClosed bool) bool {
+	return !early || !writeClosed
+}
+
+// isSilentTimeout reports whether a failed query can indicate a dead upstream
+// connection. DeadlineExceeded errors count, including stream errors normalized
+// from a caller deadline, but explicit caller cancellation does not.
+func isSilentTimeout(err error, parent context.Context) bool {
+	if parentErr := parentContextError(parent); parentErr != nil {
+		return errors.Is(parentErr, context.DeadlineExceeded)
+	}
+	return isNetTimeout(err) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// parentContextError reports why the caller's context has finished, including
+// a deadline that has passed before its timer could set the error.
+func parentContextError(parent context.Context) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := parent.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // resolveUDPAddr is net.ResolveUDPAddr bounded by ctx. Like it, it picks an

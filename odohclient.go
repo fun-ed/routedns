@@ -106,10 +106,23 @@ func NewODoHClient(id, proxy, target, targetConfig string, opt DoHClientOptions)
 
 // Resolve a DNS query.
 func (d *ODoHClient) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return d.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext is Resolve bounded by the caller's context. Cancellation
+// cancels this query's HTTP request context; shared config fetches keep their
+// own lifetime.
+func (d *ODoHClient) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Packing a message is not always a read-only operation, make a copy
 	q = q.Copy()
 
-	ctx, cancel := context.WithTimeout(context.Background(), d.proxy.opt.QueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.proxy.opt.QueryTimeout)
 	defer cancel()
 
 	// Build the encrypted query. The target key is retrieved on-demand

@@ -416,11 +416,16 @@ func (s *DoHListener) parseAndRespond(b []byte, w http.ResponseWriter, r *http.R
 	a := new(dns.Msg)
 	if isAllowed(s.opt.AllowedNet, ci.SourceIP) {
 		log.Debug("forwarding query to resolver", "resolver", s.r.String())
-		a, err = s.r.Resolve(q, ci)
+		a, err = resolveWithContext(r.Context(), s.r, q, ci)
 		if err != nil {
-			log.Warn("failed to resolve", "error", err)
-			a = new(dns.Msg)
-			a.SetRcode(q, dns.RcodeServerFailure)
+			if r.Context().Err() != nil {
+				log.Debug("query canceled by client", "error", err)
+				a = nil
+			} else {
+				log.Warn("failed to resolve", "error", err)
+				a = new(dns.Msg)
+				a.SetRcode(q, dns.RcodeServerFailure)
+			}
 		}
 	} else {
 		log.Debug("refusing client ip")

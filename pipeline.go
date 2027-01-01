@@ -1,6 +1,7 @@
 package rdns
 
 import (
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -77,24 +78,43 @@ func NewPipeline(id string, addr string, client DNSDialer, timeout, idle time.Du
 // to the connection. Every caller in the tree passes a copy it made to pack and
 // lets go of it here.
 func (c *Pipeline) Resolve(q *dns.Msg) (*dns.Msg, error) {
+	return c.ResolveContext(context.Background(), q)
+}
+
+// ResolveContext is Resolve bounded by the caller's context. Cancellation
+// abandons this request in the shared queue without closing the connection.
+// Once written, the shared UDP/TCP/DTLS socket read has no per-query context
+// and remains bounded by the existing transport timeout.
+func (c *Pipeline) ResolveContext(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Read while the query is still ours, for the same reason.
 	name := qName(q)
-	r := newRequest(q)
+	r := newRequest(ctx, q)
 
 	timeout := time.NewTimer(c.timeout)
 	defer timeout.Stop()
 
-	// Queue up the request or time out
+	// Queue up the request, time out or be cancelled
 	select {
 	case c.requests <- r:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-timeout.C:
 		c.metrics.err.Add("querytimeout", 1)
 		return nil, QueryTimeoutError{name}
 	}
 
-	// Wait for the request to complete or time out
+	// Wait for the request to complete, time out or be cancelled
 	select {
 	case <-r.done:
+	case <-ctx.Done():
+		c.inFlight.delete(r)
+		return nil, ctx.Err()
 	case <-timeout.C:
 		c.inFlight.delete(r)
 		c.metrics.err.Add("querytimeout", 1)
@@ -184,6 +204,11 @@ func (c *Pipeline) start() {
 					}
 					continue
 				}
+				// The caller may have gone away after the queue took the
+				// request, including while the connection was being dialled.
+				if c.inFlight.canceled(req) {
+					continue
+				}
 				log.Debug("sending query", "qname", qName(query))
 				c.metrics.query.Add(1)
 				// The write blocks if the upstream doesn't read. The reader can't end it, it
@@ -255,7 +280,7 @@ func (c *Pipeline) start() {
 						return
 					}
 				}
-				req := c.inFlight.get(h.Id) // match the answer to an in-flight query
+				req := c.inFlight.response(h.Id) // match the answer to an in-flight query
 				if req == nil {
 					c.metrics.err.Add("unexpected_a", 1)
 					log.Warn("unexpected answer received, ignoring", "qid", h.Id)
@@ -319,16 +344,25 @@ type request struct {
 	id     uint16
 	err    error
 	done   chan struct{}
+	// ctx is the caller's context. The queue checks it so a cancelled request
+	// is not sent or replayed.
+	ctx context.Context
 	// The request was sent again after its connection closed, that's only done once.
 	retried bool
 	// Nobody is waiting for the response anymore.
 	abandoned bool
+	// The writer committed to sending this query on the current connection.
+	sending bool
 }
 
-func newRequest(q *dns.Msg) *request {
+func newRequest(ctx context.Context, q *dns.Msg) *request {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &request{
 		q:      q,
 		origID: q.Id,
+		ctx:    ctx,
 		done:   make(chan struct{}),
 	}
 }
@@ -340,6 +374,8 @@ func (r *request) markDone(b []byte, err error) {
 	close(r.done)
 }
 
+const maxQueryIDs = math.MaxUint16 + 1
+
 var (
 	errInFlightFull = errors.New("too many queries in flight")
 	errAbandoned    = errors.New("query timed out before it was sent")
@@ -349,6 +385,11 @@ var (
 // responses with their requests.
 type inFlightQueue struct {
 	requests map[uint16]*request
+	// reserved holds IDs of abandoned requests that may still be in flight on the
+	// current connection. A late reply for one is dropped and its ID only becomes
+	// reusable again after that reply arrives or the connection closes. Bounded by
+	// the 16-bit ID space.
+	reserved map[uint16]struct{}
 	mu       sync.Mutex
 	maxLen   int
 }
@@ -360,23 +401,37 @@ type inFlightQueue struct {
 func (q *inFlightQueue) add(r *request) (*dns.Msg, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := r.ctx.Err(); err != nil {
+		r.abandoned = true
+		return nil, err
+	}
 	if r.abandoned {
 		return nil, errAbandoned
 	}
 	if q.requests == nil {
 		q.requests = make(map[uint16]*request)
 	}
-	if len(q.requests) >= math.MaxUint16 {
+	if len(q.requests)+len(q.reserved) >= maxQueryIDs {
 		return nil, errInFlightFull
 	}
-	var id uint16
-	for {
-		id = dns.Id()
-		if _, inUse := q.requests[id]; !inUse {
+	// Start at a random ID and count up on collision so even a forced ID source
+	// finds a free ID deterministically and never spins when the space is full.
+	id := dns.Id()
+	found := false
+	for range maxQueryIDs {
+		_, active := q.requests[id]
+		_, reserved := q.reserved[id]
+		if !active && !reserved {
+			found = true
 			break
 		}
+		id++
+	}
+	if !found {
+		return nil, errInFlightFull
 	}
 	r.id = id
+	r.sending = false
 	q.requests[id] = r
 	r.q.Id = id
 	if len(q.requests) > q.maxLen {
@@ -399,14 +454,62 @@ func (q *inFlightQueue) get(id uint16) *request {
 }
 
 // Removes a request from the queue if it is still present, and keeps it from being added
-// again. Safe to call when the request was never added or was already removed.
+// again. If the request may already have been sent, its ID stays reserved for a late
+// reply on this connection. Safe to call when the request was never added or was already
+// removed.
 func (q *inFlightQueue) delete(r *request) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	r.abandoned = true
-	if q.requests[r.id] == r {
-		delete(q.requests, r.id)
+	q.removeLocked(r)
+}
+
+// removeLocked takes the request out of the active queue, holding its ID for a
+// late reply if it may already have been sent. q.mu must be held.
+func (q *inFlightQueue) removeLocked(r *request) {
+	if q.requests[r.id] != r {
+		return
 	}
+	delete(q.requests, r.id)
+	if r.sending {
+		if q.reserved == nil {
+			q.reserved = make(map[uint16]struct{})
+		}
+		q.reserved[r.id] = struct{}{}
+	}
+}
+
+// response returns the request matching a received query ID. A late reply for an
+// abandoned request clears its reservation and is dropped.
+func (q *inFlightQueue) response(id uint16) *request {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	r, ok := q.requests[id]
+	if !ok {
+		delete(q.reserved, id)
+		return nil
+	}
+	delete(q.requests, id)
+	return r
+}
+
+// canceled reports whether the request was abandoned or its caller's context
+// is done, removing it from the queue if it is still pending. The caller's
+// context wakes its ResolveContext, so there is nothing to complete here.
+// Otherwise it records that the writer is about to send the query, so abandoning
+// it afterwards keeps its ID reserved for a late reply.
+func (q *inFlightQueue) canceled(r *request) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if r.ctx.Err() != nil {
+		r.abandoned = true
+	}
+	if r.abandoned {
+		q.removeLocked(r)
+		return true
+	}
+	r.sending = true
+	return false
 }
 
 // Clears the queue after the connection closed and returns the requests to send on a new one,
@@ -420,7 +523,12 @@ func (q *inFlightQueue) drain(unsent []*request, err error) []*request {
 		delete(q.requests, id)
 		requests = append(requests, r)
 	}
+	// A new connection has a new ID space.
+	clear(q.reserved)
 	return slices.DeleteFunc(requests, func(r *request) bool {
+		if r.ctx.Err() != nil {
+			r.abandoned = true
+		}
 		if r.abandoned {
 			return true
 		}

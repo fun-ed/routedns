@@ -1,6 +1,7 @@
 package rdns
 
 import (
+	"context"
 	"expvar"
 	"log/slog"
 	"net"
@@ -88,6 +89,15 @@ func NewBlocklist(id string, resolver Resolver, opt BlocklistOptions) (*Blocklis
 // Resolve a DNS query by first checking the query against the provided matcher.
 // Queries that do not match are passed on to the next resolver.
 func (r *Blocklist) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return r.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext forwards the caller's context to the selected resolver. Local
+// blocklist and allowlist answers do not use it.
+func (r *Blocklist) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	question := q.Question[0]
 	log := logger(r.id, q, ci)
 
@@ -101,11 +111,11 @@ func (r *Blocklist) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 		if r.AllowListResolver != nil {
 			log.Debug("matched allowlist, forwarding",
 				"resolver", r.AllowListResolver.String())
-			return r.AllowListResolver.Resolve(q, ci)
+			return resolveWithContext(ctx, r.AllowListResolver, q, ci)
 		}
 		log.Debug("matched allowlist, forwarding",
 			"resolver", r.resolver.String())
-		return r.resolver.Resolve(q, ci)
+		return resolveWithContext(ctx, r.resolver, q, ci)
 	}
 
 	ips, names, match, ok := r.matchBlocklist(q)
@@ -113,7 +123,7 @@ func (r *Blocklist) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 		log.Debug("forwarding unmodified query to resolver",
 			"resolver", r.resolver.String())
 		r.metrics.allowed.Add(1)
-		return r.resolver.Resolve(q, ci)
+		return resolveWithContext(ctx, r.resolver, q, ci)
 	}
 	log = log.With(
 		slog.String("list", match.List),
@@ -134,7 +144,7 @@ func (r *Blocklist) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	if r.BlocklistResolver != nil {
 		log.Debug("matched blocklist, forwarding",
 			"resolver", r.BlocklistResolver.String())
-		return r.BlocklistResolver.Resolve(q, ci)
+		return resolveWithContext(ctx, r.BlocklistResolver, q, ci)
 	}
 
 	answer := new(dns.Msg)

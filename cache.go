@@ -1,6 +1,7 @@
 package rdns
 
 import (
+	"context"
 	"expvar"
 	"math"
 	"math/rand"
@@ -190,20 +191,29 @@ func NewCache(id string, resolver Resolver, opt CacheOptions) *Cache {
 // Resolve a DNS query by first checking an internal cache for existing
 // results
 func (r *Cache) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	return r.ResolveContext(context.Background(), q, ci)
+}
+
+// ResolveContext is Resolve bounded by the caller's context.
+func (r *Cache) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// While multiple questions in one DNS message is part of the standard,
 	// it's not actually supported by servers. If we do get one of those,
 	// just pass it through and bypass caching. The same goes for anything that
 	// isn't a query, like NOTIFY, since the cache doesn't tell them apart.
 	if len(q.Question) > 1 || q.Opcode != dns.OpcodeQuery {
-		return r.resolver.Resolve(q, ci)
+		return resolveWithContext(ctx, r.resolver, q, ci)
 	}
 	if r.rejectMalformedOPT("query", q) {
-		return r.resolver.Resolve(q, ci)
+		return resolveWithContext(ctx, r.resolver, q, ci)
 	}
 
 	// The options are part of the key, which takes too long if there are thousands.
 	if edns0 := q.IsEdns0(); edns0 != nil && dns.Len(edns0) > maxCacheOPTSize {
-		return r.resolver.Resolve(q, ci)
+		return resolveWithContext(ctx, r.resolver, q, ci)
 	}
 
 	log := logger(r.id, q, ci)
@@ -233,7 +243,7 @@ func (r *Cache) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 					// query, prefetching or not.
 					logger(r.id, prefetchQ, ci).Debug("prefetching record")
 
-					// Send the same query upstream
+					// Prefetch has its own lifetime and is not tied to the foreground query.
 					prefetchA, err := r.resolver.Resolve(prefetchQ, ci)
 					if err != nil || prefetchA == nil {
 						return
@@ -271,8 +281,11 @@ func (r *Cache) Resolve(q *dns.Msg, ci ClientInfo) (*dns.Msg, error) {
 	// the answer, which is safe because a resolver may not modify what it is
 	// given; see the Resolver interface. The response is used for all spellings
 	// of the name, so it can't depend on the one in this query.
-	a, err := r.resolver.Resolve(lowerCaseQuery(q), ci)
+	a, err := resolveWithContext(ctx, r.resolver, lowerCaseQuery(q), ci)
 	if err != nil || a == nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	a.Question = q.Question

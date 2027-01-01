@@ -265,11 +265,16 @@ func (s *ODoHListener) ODoHqueryHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	log.Debug("received query")
 
-	a, err := s.r.Resolve(q, ci)
+	a, err := resolveWithContext(r.Context(), s.r, q, ci)
 	if err != nil {
-		metrics.err.Add("resolve", 1)
-		log.Warn("failed to resolve", "error", err)
-		a = servfail(q)
+		if r.Context().Err() != nil {
+			log.Debug("query canceled by client", "error", err)
+			a = nil
+		} else {
+			metrics.err.Add("resolve", 1)
+			log.Warn("failed to resolve", "error", err)
+			a = servfail(q)
+		}
 	}
 
 	// A nil response from the resolvers means "drop", return blank response

@@ -285,12 +285,24 @@ func (s *DoQListener) handleStream(stream *quic.Stream, connection *quic.Conn, c
 		}
 	}
 
-	// Resolve the query using the next hop
-	a, err := s.r.Resolve(q, ci)
+	// Resolve the query using the next hop. quic-go cancels stream.Context()
+	// when the peer cancels reading the response (STOP_SENDING), when the
+	// connection closes, or when this server closes the send side. Normal peer
+	// FIN only ends the receive side and does not cancel it. quic-go v0.66 has
+	// no receive-side context: a peer RESET_STREAM on its send side alone does
+	// not cancel this context. Detecting that would require reading the stream
+	// during resolution, which also consumes any extra data and must avoid
+	// treating a normal peer FIN as cancellation.
+	a, err := resolveWithContext(stream.Context(), s.r, q, ci)
 	if err != nil {
-		log.Warn("failed to resolve", "error", err)
-		a = new(dns.Msg)
-		a.SetRcode(q, dns.RcodeServerFailure)
+		if stream.Context().Err() != nil {
+			log.Debug("query canceled by client", "error", err)
+			a = nil
+		} else {
+			log.Warn("failed to resolve", "error", err)
+			a = new(dns.Msg)
+			a.SetRcode(q, dns.RcodeServerFailure)
+		}
 	}
 
 	// A nil response from the resolvers means "drop", close the stream without
