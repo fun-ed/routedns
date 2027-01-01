@@ -72,7 +72,17 @@ Example config files: [syslog.toml](../cmd/routedns/example-config/query-log.tom
 
 ### BlahDNS fork upstream and cache integrity metrics
 
-`routedns.lua.<id>.upstream` counts fixed outcomes: `timeout` (Lua deadline), `provider_timeout`, `malformed_opt`, `malformed_wire`, `trailing_data`, `upstream_error`, `nil_response`, and `ede_unregistered`. `routedns.lua.<id>.ede_codes` counts IANA codes 0–35 and an `other` bucket. These are group-level observations (including cache-backed votes), not policy verdicts or provider-level failure rates. `routedns.cache.<id>.reject` counts decoded OPT layout rejections; `routedns.cache.backend.wire_reject` counts corrupt wire data rejected by memory, Redis or raw file backends. No queried names or client identifiers appear in these labels.
+`routedns.lua.<id>.upstream` counts fixed outcomes: `timeout` (Lua or context deadline), `canceled` (caller cancellation), `provider_timeout`, `malformed_opt`, `malformed_wire`, `trailing_data`, `upstream_error`, `nil_response`, and `ede_unregistered`. `routedns.lua.<id>.ede_codes` counts IANA codes 0–35 and an `other` bucket. These are group-level observations (including cache-backed votes), not policy verdicts or provider-level failure rates. `routedns.cache.<id>.reject` counts decoded OPT layout rejections; `routedns.cache.backend.wire_reject` counts corrupt wire data rejected by memory, Redis or raw file backends. No queried names or client identifiers appear in these labels.
+
+### Provider exchange and policy metrics (below caches and Lua policy)
+
+Provider metrics are recorded at the leaf Pipeline used by UDP, TCP, DoT and DTLS resolvers, below caches, truncate-retry guards and Lua groups, so cache hits and cache-backed policy votes do not look like provider latency.
+
+- `routedns.provider.<id>.exchange_duration_us` and `routedns.provider.<id>.exchanges` record completed provider exchanges as total microseconds and count. Duration covers queueing, dial, connection replay, response decode and question validation. The average from counter rates is success-only: a response is recorded only after `validateResponseQuestion` succeeds, so wrong-question rejects, malformed/unpack errors, timeouts, abandonments and other failures are excluded. With `request-dedup`, only the shared upstream flight reaches Pipeline, so duplicate waiters add no exchange. DoH, DoQ and ODoH clients keep their existing client metrics and do not record provider exchanges here.
+- `routedns.provider.<id>.abandoned` counts provider Pipeline calls ended by caller context cancellation or deadline, keyed by fixed reasons `canceled` and `deadline`. It may include requests abandoned before or while queued, before send, or already in flight; pre-cancelled calls that never enter Pipeline are not attempts. Pipeline's own `querytimeout` is absent from this counter and remains only in `routedns.client.<id>.error.querytimeout` and the Lua `provider_timeout` outcome. This is separate from the group-level Lua `timeout`/`canceled` outcome: one Lua deadline can abandon several provider attempts in a parallel batch.
+- `routedns.provider.<id>.policy_repeat_calls` counts additional Lua policy calls to the same leaf provider within one Lua evaluation, including a repeat through an uncached guard after a cache-backed first call. It is a policy-level repeat count, not purely a network retry, and is registered against the configured leaf client resolved through known wrappers; opaque groups without a known leaf client are not attributed. When `request-dedup` is in the chain, duplicate waiters share one upstream flight: only the shared flight reaches Pipeline, and its cancellation happens only when the last waiter leaves, so per-caller deadlines and repeat attempts are masked in provider metrics.
+
+`<id>` is the configured leaf resolver ID (for example `abw-cloudflare`, `abw-quad9`, `abw-knot-reference` in production), so the label set is bounded by configuration, not by query names or clients. This is the same configured-ID metric path convention as `routedns.client.<id>`; no query names, client addresses or error text are added.
 
 ### Native Prometheus endpoint (BlahDNS fork R8)
 
@@ -84,6 +94,10 @@ The existing HTTPS admin listener also serves `GET /metrics` in Prometheus text 
 | `routedns_upstream_ede_total` | `group`, `ede` (0–35, other) |
 | `routedns_cache_reject_total` | `group`, `reason` (path and OPT reason) |
 | `routedns_cache_backend_wire_reject_total` | `backend` |
+| `routedns_provider_exchange_duration_microseconds_total` | `provider` |
+| `routedns_provider_exchanges_total` | `provider` |
+| `routedns_provider_abandoned_total` | `provider`, `reason` (canceled, deadline) |
+| `routedns_provider_policy_repeat_calls_total` | `provider` |
 | `routedns_dns_queries_total` | `listener` |
 | `routedns_dns_responses_total` | `listener`, `rcode` (recognized codes) |
 

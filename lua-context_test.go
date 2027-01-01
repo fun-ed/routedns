@@ -57,6 +57,8 @@ func TestLuaContextCancellationStopsUpstream(t *testing.T) {
 			}, upstream)
 			require.NoError(t, err)
 
+			beforeTimeout := metricValue(r.metrics.outcomes, luaUpstreamTimeout)
+			beforeCanceled := metricValue(r.metrics.outcomes, luaUpstreamCanceled)
 			done := make(chan error, 1)
 			go func() {
 				_, err := r.Resolve(testResponseQuery(), ClientInfo{})
@@ -78,7 +80,8 @@ func TestLuaContextCancellationStopsUpstream(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("context-aware upstream did not stop at the script timeout")
 			}
-			require.Equal(t, int64(1), metricValue(r.metrics.outcomes, luaUpstreamTimeout))
+			require.Equal(t, beforeTimeout+1, metricValue(r.metrics.outcomes, luaUpstreamTimeout))
+			require.Equal(t, beforeCanceled, metricValue(r.metrics.outcomes, luaUpstreamCanceled))
 		})
 	}
 }
@@ -101,6 +104,8 @@ func TestLuaResolveContextParentCancellation(t *testing.T) {
 			}, upstream)
 			require.NoError(t, err)
 
+			beforeCanceled := metricValue(r.metrics.outcomes, luaUpstreamCanceled)
+			beforeTimeout := metricValue(r.metrics.outcomes, luaUpstreamTimeout)
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			go func() {
@@ -124,7 +129,8 @@ func TestLuaResolveContextParentCancellation(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("context-aware upstream did not stop after parent cancellation")
 			}
-			require.Equal(t, int64(1), metricValue(r.metrics.outcomes, luaUpstreamTimeout))
+			require.Equal(t, beforeCanceled+1, metricValue(r.metrics.outcomes, luaUpstreamCanceled))
+			require.Equal(t, beforeTimeout, metricValue(r.metrics.outcomes, luaUpstreamTimeout))
 		})
 	}
 }

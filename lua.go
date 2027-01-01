@@ -64,6 +64,7 @@ func (r *Lua) ResolveContext(ctx context.Context, q *dns.Msg, ci ClientInfo) (*d
 
 	ctx, cancel := r.context(ctx)
 	defer cancel()
+	ctx = withLuaProviderAttempts(ctx)
 
 	// Call the "Resolve" function in the script, which returns an answer and
 	// an error, either of which may be nil.

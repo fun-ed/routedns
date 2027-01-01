@@ -39,6 +39,7 @@ type Pipeline struct {
 	requests chan *request
 	inFlight inFlightQueue
 	metrics  *listenerMetrics
+	provider *providerMetrics
 	timeout  time.Duration
 	idle     time.Duration
 }
@@ -62,6 +63,7 @@ func NewPipeline(id string, addr string, client DNSDialer, timeout, idle time.Du
 		client:   client,
 		requests: make(chan *request),
 		metrics:  newListenerMetrics("client", id),
+		provider: newProviderMetrics(id),
 		timeout:  timeout,
 		idle:     idle,
 	}
@@ -92,6 +94,7 @@ func (c *Pipeline) ResolveContext(ctx context.Context, q *dns.Msg) (*dns.Msg, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	start := time.Now()
 	// Read while the query is still ours, for the same reason.
 	name := qName(q)
 	r := newRequest(ctx, q)
@@ -103,6 +106,7 @@ func (c *Pipeline) ResolveContext(ctx context.Context, q *dns.Msg) (*dns.Msg, er
 	select {
 	case c.requests <- r:
 	case <-ctx.Done():
+		c.provider.abandon(ctx.Err())
 		return nil, ctx.Err()
 	case <-timeout.C:
 		c.metrics.err.Add("querytimeout", 1)
@@ -114,6 +118,7 @@ func (c *Pipeline) ResolveContext(ctx context.Context, q *dns.Msg) (*dns.Msg, er
 	case <-r.done:
 	case <-ctx.Done():
 		c.inFlight.delete(r)
+		c.provider.abandon(ctx.Err())
 		return nil, ctx.Err()
 	case <-timeout.C:
 		c.inFlight.delete(r)
@@ -122,6 +127,9 @@ func (c *Pipeline) ResolveContext(ctx context.Context, q *dns.Msg) (*dns.Msg, er
 	}
 
 	if r.err != nil {
+		if contextError(r.err) {
+			c.provider.abandon(r.err)
+		}
 		return nil, r.err
 	}
 
@@ -148,6 +156,7 @@ func (c *Pipeline) ResolveContext(ctx context.Context, q *dns.Msg) (*dns.Msg, er
 	if err := validateResponseQuestion(r.q, a); err != nil {
 		return nil, err
 	}
+	c.provider.observeExchange(time.Since(start))
 	return a, nil
 }
 

@@ -17,6 +17,7 @@ func luaUpstreamMetricKeys() []string {
 	return []string{
 		luaUpstreamMalformedOPT,
 		luaUpstreamTimeout,
+		luaUpstreamCanceled,
 		luaUpstreamError,
 		luaUpstreamNilResponse,
 		luaUpstreamEDEUnknown,
@@ -92,6 +93,10 @@ func TestLuaUpstreamOutcomes(t *testing.T) {
 				}}
 				r, err := NewLua("outcome-"+tc.name+"-"+mode, LuaOptions{Script: script}, upstream)
 				require.NoError(t, err)
+				before := make(map[string]int64, len(luaUpstreamMetricKeys()))
+				for _, key := range luaUpstreamMetricKeys() {
+					before[key] = metricValue(r.metrics.outcomes, key)
+				}
 
 				q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
 				answer, err := r.Resolve(q, ClientInfo{})
@@ -106,9 +111,9 @@ func TestLuaUpstreamOutcomes(t *testing.T) {
 					require.NotNil(t, answer)
 				}
 				for _, key := range luaUpstreamMetricKeys() {
-					want := int64(0)
+					want := before[key]
 					if key == tc.wantKey {
-						want = 1
+						want++
 					}
 					require.Equal(t, want, metricValue(r.metrics.outcomes, key), "metric %s", key)
 				}
@@ -135,6 +140,7 @@ func TestLuaTimeoutBoundsSequentialUpstream(t *testing.T) {
 		Script:  `function Resolve(q, ci) return Resolvers[1]:resolve(q, ci) end`,
 	}, upstream)
 	require.NoError(t, err)
+	beforeTimeout := metricValue(r.metrics.outcomes, luaUpstreamTimeout)
 
 	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
 	done := make(chan error, 1)
@@ -148,7 +154,7 @@ func TestLuaTimeoutBoundsSequentialUpstream(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Lua Resolve did not return at the script timeout")
 	}
-	require.Equal(t, int64(1), metricValue(r.metrics.outcomes, luaUpstreamTimeout))
+	require.Equal(t, beforeTimeout+1, metricValue(r.metrics.outcomes, luaUpstreamTimeout))
 	require.Equal(t, 1, upstream.HitCount())
 
 	unblock()
@@ -180,6 +186,7 @@ func TestLuaTimeoutBoundsBatchUpstream(t *testing.T) {
 		Script:  `function Resolve(q, ci) local a = ResolveBatch({Resolvers[1], Resolvers[2]}, q, ci); return a[1], nil end`,
 	}, slow, fast)
 	require.NoError(t, err)
+	beforeTimeout := metricValue(r.metrics.outcomes, luaUpstreamTimeout)
 
 	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
 	done := make(chan error, 1)
@@ -193,7 +200,7 @@ func TestLuaTimeoutBoundsBatchUpstream(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Lua Resolve did not return at the script timeout")
 	}
-	require.Equal(t, int64(1), metricValue(r.metrics.outcomes, luaUpstreamTimeout))
+	require.Equal(t, beforeTimeout+1, metricValue(r.metrics.outcomes, luaUpstreamTimeout))
 
 	unblock()
 	select {
@@ -287,14 +294,19 @@ func TestLuaUpstreamErrorClassification(t *testing.T) {
 		{errTrailingData, luaUpstreamTrailingData},
 		{errMalformedWire, luaUpstreamMalformedWire},
 	} {
+		before := metricValue(m.outcomes, tc.key)
 		_, err := luaUpstreamResult(m, nil, tc.err)
 		require.ErrorIs(t, err, tc.err)
-		require.Equal(t, int64(1), metricValue(m.outcomes, tc.key))
+		require.Equal(t, before+1, metricValue(m.outcomes, tc.key))
 	}
 	msg := &dns.Msg{Extra: []dns.RR{&dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232}, Option: []dns.EDNS0{&dns.EDNS0_EDE{InfoCode: 29}, &dns.EDNS0_EDE{InfoCode: 31}, &dns.EDNS0_EDE{InfoCode: 35}, &dns.EDNS0_EDE{InfoCode: 65535}}}}}
+	beforeEDE := make(map[string]int64, 4)
+	for _, k := range []string{"29", "31", "35", "other"} {
+		beforeEDE[k] = metricValue(m.edeCodes, k)
+	}
 	_, err := luaUpstreamResult(m, msg, nil)
 	require.NoError(t, err)
 	for _, k := range []string{"29", "31", "35", "other"} {
-		require.Equal(t, int64(1), metricValue(m.edeCodes, k))
+		require.Equal(t, beforeEDE[k]+1, metricValue(m.edeCodes, k))
 	}
 }

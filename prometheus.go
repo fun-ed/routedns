@@ -20,7 +20,11 @@ func servePrometheus(w http.ResponseWriter, r *http.Request) {
 		name, prefix, suffix, idLabel, keyLabel string
 		keys                                    []string
 	}{
-		{"routedns_upstream_outcomes_total", "routedns.lua.", ".upstream", "group", "reason", []string{"timeout", "provider_timeout", "malformed_opt", "malformed_wire", "trailing_data", "upstream_error", "nil_response", "ede_unregistered"}},
+		{"routedns_upstream_outcomes_total", "routedns.lua.", ".upstream", "group", "reason", []string{"timeout", "canceled", "provider_timeout", "malformed_opt", "malformed_wire", "trailing_data", "upstream_error", "nil_response", "ede_unregistered"}},
+		{"routedns_provider_exchange_duration_microseconds_total", "routedns.provider.", ".exchange_duration_us", "provider", "", nil},
+		{"routedns_provider_exchanges_total", "routedns.provider.", ".exchanges", "provider", "", nil},
+		{"routedns_provider_abandoned_total", "routedns.provider.", ".abandoned", "provider", "reason", []string{"canceled", "deadline"}},
+		{"routedns_provider_policy_repeat_calls_total", "routedns.provider.", ".policy_repeat_calls", "provider", "", nil},
 		{"routedns_upstream_ede_total", "routedns.lua.", ".ede_codes", "group", "ede", edeMetricKeys()},
 		{"routedns_cache_reject_total", "routedns.cache.", ".reject", "group", "reason", cacheRejectMetricKeys()},
 		{"routedns_cache_backend_wire_reject_total", "routedns.cache.backend.", "wire_reject", "", "backend", []string{"memory", "redis", "file"}},

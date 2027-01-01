@@ -8,6 +8,7 @@ import (
 	"expvar"
 	"fmt"
 	"net"
+	"sync"
 
 	lua "github.com/folbricht/glua"
 	"github.com/miekg/dns"
@@ -16,13 +17,17 @@ import (
 // Resolver functions
 
 // luaResolver is an upstream resolver as scripts see it.
-type luaResolver struct{ r Resolver }
+type luaResolver struct {
+	r        Resolver
+	provider string
+}
 
 // Fixed upstream outcome labels. No name, type, client or error text is
 // recorded, so the metric cardinality is fixed.
 const (
 	luaUpstreamMalformedOPT    = "malformed_opt"
 	luaUpstreamTimeout         = "timeout"
+	luaUpstreamCanceled        = "canceled"
 	luaUpstreamError           = "upstream_error"
 	luaUpstreamNilResponse     = "nil_response"
 	luaUpstreamEDEUnknown      = "ede_unregistered"
@@ -46,6 +51,57 @@ func (m *luaUpstreamMetrics) add(outcome string) {
 	}
 }
 
+func (m *luaUpstreamMetrics) addContextError(ctx context.Context) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		m.add(luaUpstreamCanceled)
+		return
+	}
+	m.add(luaUpstreamTimeout)
+}
+
+// luaProviderAttempts counts policy calls per leaf provider in one Lua
+// evaluation. A second call is a policy repeat call, including when the first
+// call was answered by a cache.
+type luaProviderAttempts struct {
+	mu   sync.Mutex
+	seen map[string]int
+}
+
+type luaProviderAttemptsKey struct{}
+
+func withLuaProviderAttempts(ctx context.Context) context.Context {
+	return context.WithValue(ctx, luaProviderAttemptsKey{}, new(luaProviderAttempts))
+}
+
+func luaProviderAttemptsFrom(ctx context.Context) *luaProviderAttempts {
+	a, _ := ctx.Value(luaProviderAttemptsKey{}).(*luaProviderAttempts)
+	return a
+}
+
+func (a *luaProviderAttempts) note(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.seen == nil {
+		a.seen = make(map[string]int)
+	}
+	n := a.seen[id]
+	a.seen[id] = n + 1
+	return n > 0
+}
+
+func notePolicyCall(ctx context.Context, provider string) {
+	if provider == "" {
+		return
+	}
+	attempts := luaProviderAttemptsFrom(ctx)
+	if attempts == nil {
+		return
+	}
+	if attempts.note(provider) {
+		getVarInt("provider", provider, "policy_repeat_calls").Add(1)
+	}
+}
+
 type luaMetricsKey struct{}
 
 // luaMetricsFrom returns the metrics attached to the Lua entry's context.
@@ -59,7 +115,11 @@ func luaMetricsFrom(ctx context.Context) *luaUpstreamMetrics {
 func luaResolverTypes(resolvers []Resolver) []lua.Option {
 	values := make([]*luaResolver, 0, len(resolvers))
 	for _, r := range resolvers {
-		values = append(values, &luaResolver{r})
+		provider := providerID(r)
+		if provider != "" {
+			getVarInt("provider", provider, "policy_repeat_calls")
+		}
+		values = append(values, &luaResolver{r: r, provider: provider})
 	}
 	return []lua.Option{
 		lua.Type[luaResolver](lua.Method("resolve", resolverResolve)),
@@ -77,16 +137,17 @@ func resolverResolve(c *lua.Call) error {
 
 	// Don't start more upstream work once the script has run out of time.
 	if err := ctx.Err(); err != nil {
-		metrics.add(luaUpstreamTimeout)
+		metrics.addContextError(ctx)
 		return lua.Terminate(err)
 	}
+	notePolicyCall(ctx, r.provider)
 
 	resp, err := luaResolveUpstream(ctx, r.r, msg, ci)
 	// A legacy Resolver.Resolve call that passes the deadline is left to
 	// finish in the background; end the script now rather than at the
 	// interpreter's next check, which can be a thousand more queries away.
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		metrics.add(luaUpstreamTimeout)
+		metrics.addContextError(ctx)
 		return lua.Terminate(ctxErr)
 	}
 
@@ -210,7 +271,7 @@ func resolverBatch(c *lua.Call) error {
 	ctx := c.Context()
 	metrics := luaMetricsFrom(ctx)
 	if err := ctx.Err(); err != nil {
-		metrics.add(luaUpstreamTimeout)
+		metrics.addContextError(ctx)
 		return lua.Terminate(err)
 	}
 
@@ -224,9 +285,10 @@ func resolverBatch(c *lua.Call) error {
 	results := make(chan luaBatchResult, len(resolvers))
 	for i, resolver := range resolvers {
 		if err := ctx.Err(); err != nil {
-			metrics.add(luaUpstreamTimeout)
+			metrics.addContextError(ctx)
 			return lua.Terminate(err)
 		}
+		notePolicyCall(ctx, resolver.provider)
 		request := msg.Copy()
 		go func() {
 			if err := ctx.Err(); err != nil {
@@ -242,11 +304,11 @@ func resolverBatch(c *lua.Call) error {
 	for remaining := len(resolvers); remaining > 0; remaining-- {
 		select {
 		case <-ctx.Done():
-			metrics.add(luaUpstreamTimeout)
+			metrics.addContextError(ctx)
 			return lua.Terminate(ctx.Err())
 		case res := <-results:
 			if err := ctx.Err(); err != nil {
-				metrics.add(luaUpstreamTimeout)
+				metrics.addContextError(ctx)
 				return lua.Terminate(err)
 			}
 			if answer, err := luaUpstreamResult(metrics, res.msg, res.err); err == nil {
@@ -255,7 +317,7 @@ func resolverBatch(c *lua.Call) error {
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		metrics.add(luaUpstreamTimeout)
+		metrics.addContextError(ctx)
 		return lua.Terminate(err)
 	}
 	result := lua.NewTable(len(answers), 0)
