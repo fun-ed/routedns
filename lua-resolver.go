@@ -3,6 +3,9 @@
 package rdns
 
 import (
+	"fmt"
+	"sync"
+
 	lua "github.com/folbricht/glua"
 	"github.com/miekg/dns"
 )
@@ -22,6 +25,7 @@ func luaResolverTypes(resolvers []Resolver) []lua.Option {
 	return []lua.Option{
 		lua.Type[luaResolver](lua.Method("resolve", resolverResolve)),
 		lua.Global("Resolvers", values),
+		lua.Global("ResolveBatch", lua.GoFunc(resolverBatch)),
 	}
 }
 
@@ -44,4 +48,43 @@ func resolverResolve(c *lua.Call) error {
 		return c.Return2(resp, &luaError{err})
 	}
 	return c.Return2(resp, (*luaError)(nil))
+}
+
+// Experimental bounded batch; wait for every result before returning to Lua.
+func resolverBatch(c *lua.Call) error {
+	table := c.Arg[*lua.Table](0)
+	if table.Len() < 1 || table.Len() > 3 {
+		return fmt.Errorf("ResolveBatch requires one to three resolvers")
+	}
+	if err := luaChargeArray(c, c.Value(0)); err != nil {
+		return err
+	}
+	resolvers, err := luaArray[*luaResolver](c.Value(0))
+	if err != nil {
+		return err
+	}
+	msg := c.Arg[*dns.Msg](1)
+	ci := c.Arg[ClientInfo](2)
+	answers := make([]*dns.Msg, len(resolvers))
+	var wg sync.WaitGroup
+	for i, resolver := range resolvers {
+		request := msg.Copy()
+		wg.Go(func() {
+			answer, err := resolver.r.Resolve(request, ci)
+			if err == nil {
+				answers[i] = answer
+			}
+		})
+	}
+	wg.Wait()
+	if err := c.Context().Err(); err != nil {
+		return lua.Terminate(err)
+	}
+	result := lua.NewTable(len(answers), 0)
+	for i, answer := range answers {
+		if answer != nil {
+			result.Set(lua.Int(int64(i+1)), lua.ValueOf(answer))
+		}
+	}
+	return c.Return(result)
 }
